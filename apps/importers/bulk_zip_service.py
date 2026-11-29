@@ -462,17 +462,19 @@ class BulkDoctorZipService:
                                 failed += 1
                                 continue
 
-                            # Deduplication check
+                            # Deduplication check: check personal email and name+specialty (do not match generic hospital phone or info email)
                             dup_q = Doctor.objects.none()
-                            if email:
+                            GENERIC_EMAIL_PREFIXES = {'info', 'contact', 'admin', 'support', 'help', 'reception', 'enquiry', 'enquiries', 'frontdesk', 'care', 'customercare', 'appointments', 'appointment'}
+                            is_generic = email and ('@' in email) and (email.split('@')[0].lower().strip() in GENERIC_EMAIL_PREFIXES)
+                            if email and not is_generic:
                                 dup_q = Doctor.objects.filter(Q(email__iexact=email) | Q(user__email__iexact=email))
-                            if not dup_q.exists() and contact_number:
-                                dup_q = Doctor.objects.filter(contact_number=contact_number)
                             if not dup_q.exists():
                                 if isinstance(target_hospital, Hospital):
                                     dup_q = Doctor.objects.filter(name__iexact=full_name, hospital=target_hospital, specialty__iexact=specialty)
                                 elif isinstance(target_hospital, Clinic):
                                     dup_q = Doctor.objects.filter(name__iexact=full_name, clinic=target_hospital, specialty__iexact=specialty)
+                            if not dup_q.exists():
+                                dup_q = Doctor.objects.filter(name__iexact=full_name, specialty__iexact=specialty)
 
                             if dup_q.exists():
                                 skipped += 1

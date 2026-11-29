@@ -247,13 +247,39 @@ class AdminBulkImportDoctorsView(views.APIView):
 
             if hosp_name and not hosp_name.lower().startswith('independent'):
                 clean_hosp = hosp_name.split('(')[0].split('—')[0].split('-')[0].strip().lower()
+                # 1. Exact match first
                 for name_k, h in all_hospitals.items():
-                    if clean_hosp in name_k or name_k in clean_hosp:
+                    if clean_hosp == name_k:
+                        facility_hospital = h
+                        break
+                # 2. Longest substring match
+                if not facility_hospital:
+                    for name_k, h in sorted(all_hospitals.items(), key=lambda x: len(x[0]), reverse=True):
+                        if clean_hosp in name_k or name_k in clean_hosp:
+                            facility_hospital = h
+                            break
+                if not facility_hospital:
+                    for name_k, c in all_clinics.items():
+                        if clean_hosp == name_k:
+                            facility_clinic = c
+                            break
+                if not facility_clinic:
+                    for name_k, c in sorted(all_clinics.items(), key=lambda x: len(x[0]), reverse=True):
+                        if clean_hosp in name_k or name_k in clean_hosp:
+                            facility_clinic = c
+                            break
+
+            # Fallback to filename matching if hosp_name wasn't matched to any known facility
+            if not facility_hospital and not facility_clinic and fname:
+                clean_fname = re.sub(r'\.xlsx$|\.csv$', '', fname).strip().lower()
+                clean_fname = re.sub(r'[^a-zA-Z0-9\s]', ' ', clean_fname).strip()
+                for name_k, h in sorted(all_hospitals.items(), key=lambda x: len(x[0]), reverse=True):
+                    if clean_fname in name_k or name_k in clean_fname:
                         facility_hospital = h
                         break
                 if not facility_hospital:
-                    for name_k, c in all_clinics.items():
-                        if clean_hosp in name_k or name_k in clean_hosp:
+                    for name_k, c in sorted(all_clinics.items(), key=lambda x: len(x[0]), reverse=True):
+                        if clean_fname in name_k or name_k in clean_fname:
                             facility_clinic = c
                             break
 
@@ -317,19 +343,36 @@ class AdminBulkImportDoctorsView(views.APIView):
             password = rec.get('password', '').strip() or 'Doctor@12345'
 
             try:
-                user_email = email or (username if '@' in username else f"{username}@meetadr.local")
+                # Check for shared generic facility emails (e.g. info@asterhospital.com, appointments@...)
+                GENERIC_EMAIL_PREFIXES = {'info', 'contact', 'admin', 'support', 'help', 'reception', 'enquiry', 'enquiries', 'frontdesk', 'care', 'customercare', 'appointments', 'appointment'}
+                is_generic_email = False
+                if email and '@' in email:
+                    local_part = email.split('@')[0].lower().strip()
+                    if local_part in GENERIC_EMAIL_PREFIXES:
+                        is_generic_email = True
+
+                # Determine unique doctor login account email: prefer doctor's explicit username
+                if username and '@' in username:
+                    user_email = username.lower().strip()
+                elif email and not is_generic_email:
+                    user_email = email.lower().strip()
+                elif username:
+                    user_email = f"{username.lower().strip()}@meetadr.local"
+                else:
+                    safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', full_name.lower()).strip('_')
+                    user_email = f"doc_{safe_slug}_{idx}@meetadr.local"
 
                 # De-duplication check: avoid creating duplicate doctors
+                # Only genuine duplicates: same doctor name (or unique personal account email)
                 dup_doc = None
                 if user_email and '@' in user_email and not user_email.endswith('@meetadr.local'):
-                    dup_doc = Doctor.objects.filter(Q(email__iexact=user_email) | Q(user__email__iexact=user_email)).first()
+                    dup_doc = Doctor.objects.filter(user__email__iexact=user_email).first()
 
                 if not dup_doc:
-                    q_dup = Doctor.objects.filter(name__iexact=full_name, specialty__iexact=specialty)
-                    dup_doc = q_dup.first()
+                    dup_doc = Doctor.objects.filter(name__iexact=full_name, specialty__iexact=specialty).first()
 
-                if not dup_doc and contact_number and len(contact_number) >= 7:
-                    dup_doc = Doctor.objects.filter(contact_number=contact_number).first()
+                if not dup_doc:
+                    dup_doc = Doctor.objects.filter(name__iexact=full_name).first()
 
                 if dup_doc:
                     # Check if incoming record has an affiliated hospital/clinic to link
@@ -369,15 +412,26 @@ class AdminBulkImportDoctorsView(views.APIView):
                 # User account
                 user = None
                 if user_email:
-                    if not User.objects.filter(email=user_email).exists():
+                    existing_user = User.objects.filter(email__iexact=user_email).first()
+                    if not existing_user:
                         user = User.objects.create_user(
                             email=user_email,
                             password=password,
                             role=UserRole.DOCTOR,
                             name=full_name,
                         )
+                    elif not hasattr(existing_user, 'doctor_profile'):
+                        user = existing_user
                     else:
-                        user = User.objects.filter(email=user_email).first()
+                        # Email collision with another doctor; assign unique local email
+                        safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', full_name.lower()).strip('_')
+                        unique_email = f"doc_{safe_slug}_{uuid.uuid4().hex[:6]}@meetadr.local"
+                        user = User.objects.create_user(
+                            email=unique_email,
+                            password=password,
+                            role=UserRole.DOCTOR,
+                            name=full_name,
+                        )
 
                 doc = Doctor.objects.create(
                     user=user,
@@ -906,19 +960,36 @@ class FacilityBulkImportDoctorsView(views.APIView):
             password = rec.get('password', '').strip() or 'Doctor@12345'
 
             try:
-                user_email = email or (username if '@' in username else f"{username}@meetadr.local")
+                # Check for shared generic facility emails (e.g. info@asterhospital.com, appointments@...)
+                GENERIC_EMAIL_PREFIXES = {'info', 'contact', 'admin', 'support', 'help', 'reception', 'enquiry', 'enquiries', 'frontdesk', 'care', 'customercare', 'appointments', 'appointment'}
+                is_generic_email = False
+                if email and '@' in email:
+                    local_part = email.split('@')[0].lower().strip()
+                    if local_part in GENERIC_EMAIL_PREFIXES:
+                        is_generic_email = True
+
+                # Determine unique doctor login account email: prefer doctor's explicit username
+                if username and '@' in username:
+                    user_email = username.lower().strip()
+                elif email and not is_generic_email:
+                    user_email = email.lower().strip()
+                elif username:
+                    user_email = f"{username.lower().strip()}@meetadr.local"
+                else:
+                    safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', full_name.lower()).strip('_')
+                    user_email = f"doc_{safe_slug}_{idx}@meetadr.local"
 
                 # De-duplication check: avoid creating duplicate doctors in facility
+                # Only genuine duplicates: same doctor name (or unique personal account email)
                 dup_doc = None
                 if user_email and '@' in user_email and not user_email.endswith('@meetadr.local'):
-                    dup_doc = Doctor.objects.filter(Q(email__iexact=user_email) | Q(user__email__iexact=user_email)).first()
+                    dup_doc = Doctor.objects.filter(user__email__iexact=user_email).first()
 
                 if not dup_doc:
-                    q_dup = Doctor.objects.filter(name__iexact=full_name, specialty__iexact=specialty)
-                    dup_doc = q_dup.first()
+                    dup_doc = Doctor.objects.filter(name__iexact=full_name, specialty__iexact=specialty).first()
 
-                if not dup_doc and contact_number and len(contact_number) >= 7:
-                    dup_doc = Doctor.objects.filter(contact_number=contact_number).first()
+                if not dup_doc:
+                    dup_doc = Doctor.objects.filter(name__iexact=full_name).first()
 
                 if dup_doc:
                     linked_new_facility = False
@@ -953,17 +1024,29 @@ class FacilityBulkImportDoctorsView(views.APIView):
                         })
                         continue
 
+                # User account
                 user = None
                 if user_email:
-                    if not User.objects.filter(email=user_email).exists():
+                    existing_user = User.objects.filter(email__iexact=user_email).first()
+                    if not existing_user:
                         user = User.objects.create_user(
                             email=user_email,
                             password=password,
                             role=UserRole.DOCTOR,
                             name=full_name,
                         )
+                    elif not hasattr(existing_user, 'doctor_profile'):
+                        user = existing_user
                     else:
-                        user = User.objects.filter(email=user_email).first()
+                        # Email collision with another doctor; assign unique local email
+                        safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', full_name.lower()).strip('_')
+                        unique_email = f"doc_{safe_slug}_{uuid.uuid4().hex[:6]}@meetadr.local"
+                        user = User.objects.create_user(
+                            email=unique_email,
+                            password=password,
+                            role=UserRole.DOCTOR,
+                            name=full_name,
+                        )
 
                 doc = Doctor.objects.create(
                     user=user,
