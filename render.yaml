@@ -3,7 +3,7 @@ services:
     name: meetadrbackend
     runtime: python
     buildCommand: ./build.sh
-    startCommand: gunicorn config.wsgi:application
+    startCommand: gunicorn config.wsgi:application --timeout 180
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8

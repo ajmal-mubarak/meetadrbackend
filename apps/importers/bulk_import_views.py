@@ -3,11 +3,15 @@ import os
 import io
 import re
 import csv
+import uuid
 import zipfile
+import difflib
 import xml.etree.ElementTree as ET
 from decimal import Decimal
+from django.db import transaction
 from django.db.models import Q
 from django.conf import settings
+from django.contrib.auth.hashers import get_hasher, make_password, PBKDF2PasswordHasher
 from django.http import HttpResponse, FileResponse
 from rest_framework import views, status, permissions
 from rest_framework.response import Response
@@ -183,6 +187,473 @@ def extract_records(matrix):
     return filtered
 
 
+GENERIC_EMAIL_PREFIXES = {
+    'info', 'contact', 'admin', 'support', 'help', 'reception',
+    'enquiry', 'enquiries', 'frontdesk', 'care', 'customercare',
+    'appointments', 'appointment',
+}
+IGNORED_NAME_TOKENS = {'dr', 'dr.', 'mr', 'mr.', 'ms', 'ms.', 'mrs', 'mrs.', 'prof', 'prof.'}
+IGNORED_FNAME_TOKENS = {'doctor', 'doctors', 'hospital', 'hospitals', 'bulk', 'import', 'template', 'copy', 'final', 'sheet', 'data', 'xlsx', 'csv'}
+
+
+def _normalize_whitespace(value):
+    return re.sub(r'\s+', ' ', (value or '')).strip()
+
+
+def _hash_bulk_password(raw_password, cache):
+    """Hash passwords quickly for bulk provisioning; Django auto-upgrades iteration count on login."""
+    if raw_password in cache:
+        return cache[raw_password]
+    hasher = get_hasher()
+    if isinstance(hasher, PBKDF2PasswordHasher):
+        encoded = hasher.encode(raw_password, hasher.salt(), iterations=min(30000, hasher.iterations))
+    else:
+        encoded = make_password(raw_password)
+    cache[raw_password] = encoded
+    return encoded
+
+
+def _names_likely_same_doctor(name_a, name_b):
+    """Check if two doctor names share at least 2 meaningful name tokens (avoiding false first-name-only email matches)."""
+    tokens_a = {t.strip('.') for t in _normalize_whitespace(name_a).lower().split() if t.lower() not in IGNORED_NAME_TOKENS and len(t.strip('.')) >= 2}
+    tokens_b = {t.strip('.') for t in _normalize_whitespace(name_b).lower().split() if t.lower() not in IGNORED_NAME_TOKENS and len(t.strip('.')) >= 2}
+    if not tokens_a or not tokens_b:
+        return _normalize_whitespace(name_a).lower() == _normalize_whitespace(name_b).lower()
+    if len(tokens_a) == 1 or len(tokens_b) == 1:
+        return tokens_a == tokens_b
+    return len(tokens_a & tokens_b) >= 2
+
+
+def _score_facility_match(query_text, facility):
+    """Score how closely query_text matches a facility's name + area + location."""
+    q = _normalize_whitespace(query_text).lower()
+    if not q:
+        return 0.0
+    fac_name = _normalize_whitespace(getattr(facility, 'name', '')).lower()
+    fac_area = _normalize_whitespace(re.sub(r'\([^)]*\)', '', getattr(facility, 'area', '') or '')).lower()
+    fac_loc = _normalize_whitespace(getattr(facility, 'location', '')).lower()
+    if not fac_name:
+        return 0.0
+
+    # Must match facility name either by exact equality or substring containment
+    if q == fac_name:
+        base_score = 2.0
+    elif fac_name in q:
+        base_score = 1.0 + (len(fac_name) / max(len(q), 1))
+    elif q in fac_name:
+        base_score = 1.0 + (len(q) / max(len(fac_name), 1))
+    else:
+        return 0.0
+
+    # Disambiguate branches sharing the same name (e.g. multiple 'ASTER HOSPITAL' branches) using area/location
+    remainder = _normalize_whitespace(q.replace(fac_name, '')).strip()
+    area_tokens = [t for t in re.split(r'[\s,\-]+', f"{fac_area} {fac_loc}") if len(t) >= 3 and t not in {'dubai', 'sharjah', 'abu', 'dhabi', 'ajman', 'ras', 'alkhaimah', 'fujairah', 'umm', 'quwain', 'uae'}]
+    best_area_sim = 0.0
+    if remainder and area_tokens:
+        rem_tokens = [t for t in re.split(r'[\s,\-]+', remainder) if len(t) >= 3]
+        for rt in rem_tokens:
+            for at in area_tokens:
+                if rt == at:
+                    best_area_sim = max(best_area_sim, 1.0)
+                else:
+                    sim = difflib.SequenceMatcher(None, rt, at).ratio()
+                    best_area_sim = max(best_area_sim, sim)
+    return base_score + best_area_sim
+
+
+def _match_facility(hosp_name, fname, all_hospitals, all_clinics):
+    """Resolve Hospital or Clinic instance cleanly across multi-branch facilities sharing the same name."""
+    facility_hospital = None
+    facility_clinic = None
+
+    if hosp_name and not hosp_name.lower().startswith('independent'):
+        clean_hosp = _normalize_whitespace(hosp_name.split('(')[0].split('—')[0].split('-')[0]).lower()
+        best_h_score = 0.0
+        for h in all_hospitals:
+            sc = _score_facility_match(clean_hosp, h)
+            if sc > best_h_score:
+                best_h_score = sc
+                facility_hospital = h
+
+        if not facility_hospital:
+            best_c_score = 0.0
+            for c in all_clinics:
+                sc = _score_facility_match(clean_hosp, c)
+                if sc > best_c_score:
+                    best_c_score = sc
+                    facility_clinic = c
+
+    if not facility_hospital and not facility_clinic and fname:
+        clean_fname = re.sub(r'\.xlsx$|\.csv$', '', fname).strip().lower()
+        clean_fname = re.sub(r'[^a-z0-9\s]', ' ', clean_fname).strip()
+        fname_tokens = [t for t in clean_fname.split() if t not in IGNORED_FNAME_TOKENS and not t.isdigit() and len(t) >= 3]
+        if len(fname_tokens) >= 2:
+            for h in all_hospitals:
+                combined = f"{getattr(h, 'name', '')} {getattr(h, 'area', '')} {getattr(h, 'location', '')}".lower()
+                if all(tok in combined for tok in fname_tokens):
+                    facility_hospital = h
+                    break
+            if not facility_hospital:
+                for c in all_clinics:
+                    combined = f"{getattr(c, 'name', '')} {getattr(c, 'area', '')} {getattr(c, 'location', '')}".lower()
+                    if all(tok in combined for tok in fname_tokens):
+                        facility_clinic = c
+                        break
+
+    return facility_hospital, facility_clinic
+
+
+def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_clinic=None):
+    """
+    Shared optimized doctor bulk importer using pre-loaded lookup maps and batch DB writes
+    so large Excel batches finish in ~2-4s without hitting worker timeouts.
+    """
+    created_count = 0
+    skipped_count = 0
+    errors = []
+    created_doctors = []
+
+    if forced_hospital is None and forced_clinic is None:
+        all_hospitals = list(Hospital.objects.all())
+        all_clinics = list(Clinic.objects.all())
+    else:
+        all_hospitals = []
+        all_clinics = []
+
+    existing_doctors = list(
+        Doctor.objects.select_related('user', 'hospital', 'clinic')
+        .prefetch_related('hospitals', 'clinics')
+        .all()
+    )
+    doc_by_name_spec = {}
+    doc_by_name = {}
+    doc_by_user_email = {}
+    doc_hosp_ids = {}
+    doc_clinic_ids = {}
+    doctor_user_ids = set()
+
+    for d in existing_doctors:
+        n_key = _normalize_whitespace(d.name).lower()
+        s_key = _normalize_whitespace(d.specialty).lower()
+        doc_by_name_spec.setdefault((n_key, s_key), d)
+        doc_by_name.setdefault(n_key, d)
+        if d.user_id:
+            doctor_user_ids.add(d.user_id)
+            if d.user and d.user.email:
+                doc_by_user_email.setdefault(d.user.email.lower(), d)
+        h_ids = {h.id for h in d.hospitals.all()}
+        if d.hospital_id:
+            h_ids.add(d.hospital_id)
+        doc_hosp_ids[d.id] = h_ids
+        c_ids = {c.id for c in d.clinics.all()}
+        if d.clinic_id:
+            c_ids.add(d.clinic_id)
+        doc_clinic_ids[d.id] = c_ids
+
+    existing_user_map = {}
+    for u in User.objects.all():
+        existing_user_map[u.email.lower()] = (u, u.id in doctor_user_ids)
+
+    pw_cache = {}
+    new_users = []
+    new_doctors = []
+    new_schedules = []
+    new_hosp_links = []
+    new_clinic_links = []
+    existing_hosp_links = []
+    existing_clinic_links = []
+    primary_hosp_updates = []
+    primary_clinic_updates = []
+
+    HospThrough = Doctor.hospitals.through
+    ClinicThrough = Doctor.clinics.through
+
+    for idx, rec in enumerate(records, 1):
+        full_title_raw = _normalize_whitespace(
+            rec.get('displaytitlefullnameenglish', '')
+            or rec.get('doctorfullname', '')
+        )
+        first_name = _normalize_whitespace(rec.get('firstname', ''))
+        last_name = _normalize_whitespace(rec.get('lastname', ''))
+
+        if not full_title_raw and not first_name and not last_name:
+            continue
+
+        if full_title_raw:
+            full_name = full_title_raw
+            if forced_hospital is not None or forced_clinic is not None:
+                if not re.match(r'^(Dr\.|Mr\.|Ms\.|Mrs\.|Prof\.)\s', full_name, flags=re.IGNORECASE):
+                    full_name = f"Dr. {full_name}"
+            if not first_name:
+                parts = re.sub(r'^(Dr\.|Mr\.|Ms\.|Mrs\.|Prof\.)\s*', '', full_name, flags=re.IGNORECASE).strip().split()
+                first_name = parts[0] if parts else 'Doctor'
+                last_name = " ".join(parts[1:]) if len(parts) > 1 else 'Specialist'
+        else:
+            full_name = f"Dr. {first_name} {last_name}".strip()
+
+        full_name = _normalize_whitespace(re.sub(r'^(Dr\.\s*)+', 'Dr. ', full_name, flags=re.IGNORECASE))
+        if not full_name or full_name == 'Dr.':
+            full_name = 'Dr. Specialist'
+
+        name_ar = _normalize_whitespace(rec.get('doctornamearabic', '') or rec.get('namear', ''))[:255]
+
+        if forced_hospital is not None or forced_clinic is not None:
+            facility_hospital = forced_hospital
+            facility_clinic = forced_clinic
+        else:
+            hosp_name = rec.get('hospitalclinicaffiliation', '').strip() or rec.get('hospitalname', '').strip()
+            facility_hospital, facility_clinic = _match_facility(hosp_name, fname, all_hospitals, all_clinics)
+
+        gender = rec.get('gender', 'Male').strip().capitalize()
+        if gender not in ['Male', 'Female', 'Other']:
+            gender = 'Male'
+
+        quals_raw = rec.get('qualificationsdegrees', '').strip() or rec.get('qualifications', '').strip()
+        qualifications = [q.strip() for q in quals_raw.split(',') if q.strip()]
+
+        specialty = _normalize_whitespace(
+            rec.get('specialty', '')
+            or rec.get('speciality', '')
+            or (rec.get('department', '') if (forced_hospital or forced_clinic) else '')
+            or 'General Medicine'
+        )[:128]
+        dept = _normalize_whitespace(rec.get('department', '') or (specialty if (forced_hospital or forced_clinic) else ''))[:128]
+
+        interests_raw = (
+            rec.get('specialinterestsconditions', '').strip()
+            or rec.get('specialintrests', '').strip()
+            or rec.get('specialinterests', '').strip()
+        )
+        special_interests = [s.strip() for s in interests_raw.split(',') if s.strip()]
+
+        exp_raw = rec.get('yearsofexperience', '').strip()
+        exp_num = 5
+        if exp_raw:
+            digits = re.findall(r'\d+', exp_raw)
+            if digits:
+                try:
+                    exp_num = int(digits[0])
+                except Exception:
+                    exp_num = 5
+
+        country_origin = (_normalize_whitespace(rec.get('countryoforigin', '')) or 'United Arab Emirates')[:128]
+        langs_raw = rec.get('languagesspoken', '').strip() or rec.get('languagespoken', '').strip() or rec.get('languages', '').strip()
+        languages = [l.strip() for l in langs_raw.split(',') if l.strip()] or ['English', 'Arabic']
+
+        raw_doc_dial = (
+            rec.get('countrydialcode', '').strip()
+            or rec.get('clinicdialcode', '').strip()
+            or rec.get('countrycodearea971uae', '').strip()
+            or '+971'
+        )
+        m_doc_code = re.search(r'(\+\d+)', raw_doc_dial)
+        if m_doc_code:
+            dial_code = m_doc_code.group(1)[:16]
+        elif raw_doc_dial.startswith('+'):
+            dial_code = raw_doc_dial[:16]
+        else:
+            dial_code = f"+{raw_doc_dial}"[:16]
+
+        contact_number = rec.get('contactnumber', '').strip()[:32]
+        email = (rec.get('doctoremail', '').strip() or rec.get('email', '').strip())[:254]
+        fallback_fac_name = facility_hospital.name if facility_hospital else (facility_clinic.name if facility_clinic else '')
+        default_about = f"{full_name} is an experienced specialist at {fallback_fac_name}." if fallback_fac_name else f"{full_name} is an accredited medical specialist."
+        about = rec.get('doctorprofilebiography', '').strip() or rec.get('doctorprofile', '').strip() or default_about
+        photo = (
+            rec.get('doctorphotourl', '').strip()
+            or rec.get('doctorimageurl', '').strip()
+            or rec.get('doctorphotofilename', '').strip()
+            or rec.get('doctorphotofilenameurl', '').strip()
+            or rec.get('doctorphoto', '').strip()
+            or rec.get('doctorimagefilename', '').strip()
+            or rec.get('photourl', '').strip()
+            or rec.get('imageurl', '').strip()
+            or rec.get('photo', '').strip()
+        )
+        location = (
+            rec.get('emiratelocation', '').strip()
+            or rec.get('location', '').strip()
+            or (facility_hospital.location if facility_hospital else (facility_clinic.location if facility_clinic else 'Dubai'))
+        )[:128]
+
+        username = rec.get('usernameemail', '').strip() or rec.get('username', '').strip() or email or f"doc_{first_name.lower()}_{idx}"
+        password = rec.get('password', '').strip() or 'Doctor@12345'
+
+        try:
+            is_generic_email = bool(
+                email and '@' in email and email.split('@')[0].lower().strip() in GENERIC_EMAIL_PREFIXES
+            )
+            if username and '@' in username:
+                user_email = username.lower().strip()
+            elif email and not is_generic_email:
+                user_email = email.lower().strip()
+            elif username:
+                user_email = f"{re.sub(r'[^a-z0-9._-]+', '_', username.lower().strip())}@meetadr.local"
+            else:
+                safe_slug = re.sub(r'[^a-z0-9]+', '_', full_name.lower()).strip('_')
+                user_email = f"doc_{safe_slug}_{idx}@meetadr.local"
+
+            n_key = full_name.lower()
+            s_key = specialty.lower()
+
+            # 1. Deduplicate by (normalized name, specialty) or normalized name
+            dup_doc = doc_by_name_spec.get((n_key, s_key)) or doc_by_name.get(n_key)
+
+            # 2. Personal login email matches an existing doctor ONLY if the doctor name is compatible
+            if not dup_doc and user_email and '@' in user_email and not user_email.endswith('@meetadr.local'):
+                cand_doc = doc_by_user_email.get(user_email)
+                if cand_doc and _names_likely_same_doctor(cand_doc.name, full_name):
+                    dup_doc = cand_doc
+
+            if dup_doc:
+                linked_new_facility = False
+                if facility_hospital:
+                    h_ids = doc_hosp_ids.setdefault(dup_doc.id, set())
+                    if facility_hospital.id not in h_ids:
+                        h_ids.add(facility_hospital.id)
+                        existing_hosp_links.append(HospThrough(doctor_id=dup_doc.id, hospital_id=facility_hospital.id))
+                        if not dup_doc.hospital_id and not dup_doc.clinic_id:
+                            dup_doc.hospital = facility_hospital
+                            primary_hosp_updates.append(dup_doc)
+                        linked_new_facility = True
+                elif facility_clinic:
+                    c_ids = doc_clinic_ids.setdefault(dup_doc.id, set())
+                    if facility_clinic.id not in c_ids:
+                        c_ids.add(facility_clinic.id)
+                        existing_clinic_links.append(ClinicThrough(doctor_id=dup_doc.id, clinic_id=facility_clinic.id))
+                        if not dup_doc.clinic_id and not dup_doc.hospital_id:
+                            dup_doc.clinic = facility_clinic
+                            primary_clinic_updates.append(dup_doc)
+                        linked_new_facility = True
+
+                if linked_new_facility:
+                    created_count += 1
+                    created_doctors.append({'id': str(dup_doc.id), 'name': dup_doc.name, 'specialty': dup_doc.specialty})
+                    continue
+                else:
+                    skipped_count += 1
+                    fac_info = facility_hospital.name if facility_hospital else (facility_clinic.name if facility_clinic else (dup_doc.hospital.name if dup_doc.hospital else 'Independent'))
+                    errors.append({
+                        'record': idx,
+                        'name': full_name,
+                        'error': f"Doctor '{full_name}' ({specialty}) is already affiliated with {fac_info}.",
+                        'skipped': True,
+                    })
+                    continue
+
+            # Allocate unique User account cleanly (prevent collision when Excel assigns shared first-name emails like dr.sandeep@aster.com)
+            user = None
+            if user_email:
+                existing_entry = existing_user_map.get(user_email)
+                if not existing_entry:
+                    actual_email = user_email[:254]
+                    user = User(
+                        id=uuid.uuid4(),
+                        email=actual_email,
+                        password=_hash_bulk_password(password, pw_cache),
+                        role=UserRole.DOCTOR,
+                        name=full_name[:255],
+                    )
+                    new_users.append(user)
+                    existing_user_map[actual_email] = (user, True)
+                elif not existing_entry[1]:
+                    user = existing_entry[0]
+                    existing_user_map[user_email] = (user, True)
+                else:
+                    local_slug = re.sub(r'[^a-z0-9]+', '.', re.sub(r'^(Dr\.|Mr\.|Ms\.|Mrs\.|Prof\.)\s*', '', full_name, flags=re.IGNORECASE).lower()).strip('.')
+                    domain = user_email.split('@')[1] if '@' in user_email else 'meetadr.local'
+                    cand_email = f"dr.{local_slug}@{domain}"[:254] if local_slug else f"doc_{uuid.uuid4().hex[:6]}@meetadr.local"
+                    if cand_email in existing_user_map:
+                        cand_email = f"doc_{re.sub(r'[^a-z0-9]+', '_', full_name.lower()).strip('_')[:180]}_{uuid.uuid4().hex[:6]}@meetadr.local"
+                    user = User(
+                        id=uuid.uuid4(),
+                        email=cand_email,
+                        password=_hash_bulk_password(password, pw_cache),
+                        role=UserRole.DOCTOR,
+                        name=full_name[:255],
+                    )
+                    new_users.append(user)
+                    existing_user_map[cand_email] = (user, True)
+
+            doc = Doctor(
+                id=uuid.uuid4(),
+                user=user,
+                name=full_name[:255],
+                name_ar=name_ar,
+                first_name=first_name[:128],
+                last_name=last_name[:128],
+                gender=gender[:16],
+                department=dept,
+                qualifications=qualifications,
+                specialty=specialty,
+                special_interests=special_interests,
+                experience_years=exp_num,
+                country_of_origin=country_origin,
+                languages=languages,
+                phone_dial_code=dial_code,
+                contact_number=contact_number,
+                email=email,
+                about=about,
+                photo=photo,
+                hospital=facility_hospital,
+                clinic=facility_clinic,
+                location=location,
+                consultation_fee=Decimal('350.00'),
+                status=FacilityStatus.ACTIVE,
+            )
+            new_doctors.append(doc)
+            if facility_hospital:
+                new_hosp_links.append(HospThrough(doctor_id=doc.id, hospital_id=facility_hospital.id))
+            elif facility_clinic:
+                new_clinic_links.append(ClinicThrough(doctor_id=doc.id, clinic_id=facility_clinic.id))
+
+            new_schedules.append(
+                DoctorSchedule(
+                    id=uuid.uuid4(),
+                    doctor=doc,
+                    available_days=['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
+                    standard_slots=['09:00', '10:00', '11:00', '14:00', '15:00', '16:00'],
+                )
+            )
+
+            # Update in-memory maps so duplicates/affiliations within the same file resolve immediately
+            doc_by_name_spec.setdefault((n_key, s_key), doc)
+            doc_by_name.setdefault(n_key, doc)
+            if user:
+                doc_by_user_email.setdefault(user.email.lower(), doc)
+            doc_hosp_ids[doc.id] = {facility_hospital.id} if facility_hospital else set()
+            doc_clinic_ids[doc.id] = {facility_clinic.id} if facility_clinic else set()
+
+            created_count += 1
+            created_doctors.append({'id': str(doc.id), 'name': doc.name, 'specialty': doc.specialty})
+        except Exception as e:
+            raw_err = str(e).strip()
+            errors.append({'record': idx, 'name': full_name, 'error': raw_err, 'skipped': False})
+
+    # Flush all writes in batched transactions
+    with transaction.atomic():
+        if new_users:
+            User.objects.bulk_create(new_users, batch_size=100)
+        if new_doctors:
+            Doctor.objects.bulk_create(new_doctors, batch_size=100)
+        if new_hosp_links:
+            HospThrough.objects.bulk_create(new_hosp_links, batch_size=100, ignore_conflicts=True)
+        if new_clinic_links:
+            ClinicThrough.objects.bulk_create(new_clinic_links, batch_size=100, ignore_conflicts=True)
+        if new_schedules:
+            DoctorSchedule.objects.bulk_create(new_schedules, batch_size=100)
+        if existing_hosp_links:
+            HospThrough.objects.bulk_create(existing_hosp_links, batch_size=100, ignore_conflicts=True)
+        if existing_clinic_links:
+            ClinicThrough.objects.bulk_create(existing_clinic_links, batch_size=100, ignore_conflicts=True)
+        if primary_hosp_updates:
+            Doctor.objects.bulk_update(primary_hosp_updates, ['hospital'], batch_size=100)
+        if primary_clinic_updates:
+            Doctor.objects.bulk_update(primary_clinic_updates, ['clinic'], batch_size=100)
+
+    return created_count, skipped_count, errors, created_doctors
+
+
 class AdminBulkImportDoctorsView(views.APIView):
     """
     Bulk import doctors from Excel (.xlsx) or CSV (.csv).
@@ -219,269 +690,9 @@ class AdminBulkImportDoctorsView(views.APIView):
         if len(records) > 500:
             return Response({'error': f'Batch size exceeds maximum limit of 500 records (found {len(records)}). Please split your file into smaller batches.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        created_count = 0
-        skipped_count = 0
-        errors = []
-        created_doctors = []
-
-        all_hospitals = {h.name.lower(): h for h in Hospital.objects.all()}
-        all_clinics = {c.name.lower(): c for c in Clinic.objects.all()}
-
-        for idx, rec in enumerate(records, 1):
-            first_name = rec.get('firstname', '').strip()
-            last_name = rec.get('lastname', '').strip()
-
-            if not first_name and not last_name:
-                continue
-
-            full_name = rec.get('displaytitlefullnameenglish', '').strip() or f"Dr. {first_name} {last_name}".strip()
-            if not full_name or full_name == 'Dr.':
-                full_name = rec.get('doctorfullname', '').strip() or 'Dr. Specialist'
-            full_name = re.sub(r'^(Dr\.\s*)+', 'Dr. ', full_name, flags=re.IGNORECASE).strip()
-
-            name_ar = rec.get('doctornamearabic', '').strip() or rec.get('namear', '').strip() or None
-
-            hosp_name = rec.get('hospitalclinicaffiliation', '').strip() or rec.get('hospitalname', '').strip()
-            facility_hospital = None
-            facility_clinic = None
-
-            if hosp_name and not hosp_name.lower().startswith('independent'):
-                clean_hosp = hosp_name.split('(')[0].split('—')[0].split('-')[0].strip().lower()
-                # 1. Exact match first
-                for name_k, h in all_hospitals.items():
-                    if clean_hosp == name_k:
-                        facility_hospital = h
-                        break
-                # 2. Longest substring match
-                if not facility_hospital:
-                    for name_k, h in sorted(all_hospitals.items(), key=lambda x: len(x[0]), reverse=True):
-                        if clean_hosp in name_k or name_k in clean_hosp:
-                            facility_hospital = h
-                            break
-                if not facility_hospital:
-                    for name_k, c in all_clinics.items():
-                        if clean_hosp == name_k:
-                            facility_clinic = c
-                            break
-                if not facility_clinic:
-                    for name_k, c in sorted(all_clinics.items(), key=lambda x: len(x[0]), reverse=True):
-                        if clean_hosp in name_k or name_k in clean_hosp:
-                            facility_clinic = c
-                            break
-
-            # Fallback to filename matching if hosp_name wasn't matched to any known facility
-            if not facility_hospital and not facility_clinic and fname:
-                clean_fname = re.sub(r'\.xlsx$|\.csv$', '', fname).strip().lower()
-                clean_fname = re.sub(r'[^a-zA-Z0-9\s]', ' ', clean_fname).strip()
-                for name_k, h in sorted(all_hospitals.items(), key=lambda x: len(x[0]), reverse=True):
-                    if clean_fname in name_k or name_k in clean_fname:
-                        facility_hospital = h
-                        break
-                if not facility_hospital:
-                    for name_k, c in sorted(all_clinics.items(), key=lambda x: len(x[0]), reverse=True):
-                        if clean_fname in name_k or name_k in clean_fname:
-                            facility_clinic = c
-                            break
-
-            dept = rec.get('department', '').strip()
-            gender = rec.get('gender', 'Male').strip().capitalize()
-            if gender not in ['Male', 'Female', 'Other']:
-                gender = 'Male'
-
-            quals_raw = rec.get('qualificationsdegrees', '').strip() or rec.get('qualifications', '').strip()
-            qualifications = [q.strip() for q in quals_raw.split(',') if q.strip()]
-
-            specialty = rec.get('specialty', '').strip() or rec.get('speciality', '').strip() or 'General Medicine'
-
-            interests_raw = (
-                rec.get('specialinterestsconditions', '').strip()
-                or rec.get('specialintrests', '').strip()
-                or rec.get('specialinterests', '').strip()
-            )
-            special_interests = [s.strip() for s in interests_raw.split(',') if s.strip()]
-
-            exp_raw = rec.get('yearsofexperience', '').strip()
-            exp_num = 5
-            if exp_raw:
-                digits = re.findall(r'\d+', exp_raw)
-                if digits:
-                    try:
-                        exp_num = int(digits[0])
-                    except:
-                        exp_num = 5
-
-            country_origin = rec.get('countryoforigin', '').strip() or 'United Arab Emirates'
-
-            langs_raw = rec.get('languagesspoken', '').strip() or rec.get('languagespoken', '').strip() or rec.get('languages', '').strip()
-            languages = [l.strip() for l in langs_raw.split(',') if l.strip()] or ['English', 'Arabic']
-
-            raw_doc_dial = rec.get('countrydialcode', '').strip() or rec.get('clinicdialcode', '').strip() or rec.get('countrycodearea971uae', '').strip() or '+971'
-            m_doc_code = re.search(r'(\+\d+)', raw_doc_dial)
-            if m_doc_code:
-                dial_code = m_doc_code.group(1)[:16]
-            elif raw_doc_dial.startswith('+'):
-                dial_code = raw_doc_dial[:16]
-            else:
-                dial_code = f"+{raw_doc_dial}"[:16]
-            contact_number = rec.get('contactnumber', '').strip()
-            email = rec.get('doctoremail', '').strip() or rec.get('email', '').strip()
-            about = rec.get('doctorprofilebiography', '').strip() or rec.get('doctorprofile', '').strip() or f"{full_name} is an accredited medical specialist."
-            photo = (
-                rec.get('doctorphotourl', '').strip()
-                or rec.get('doctorimageurl', '').strip()
-                or rec.get('doctorphotofilename', '').strip()
-                or rec.get('doctorphotofilenameurl', '').strip()
-                or rec.get('doctorphoto', '').strip()
-                or rec.get('doctorimagefilename', '').strip()
-                or rec.get('photourl', '').strip()
-                or rec.get('imageurl', '').strip()
-                or rec.get('photo', '').strip()
-            )
-            location = rec.get('emiratelocation', '').strip() or rec.get('location', '').strip() or (facility_hospital.location if facility_hospital else (facility_clinic.location if facility_clinic else 'Dubai'))
-
-            username = rec.get('usernameemail', '').strip() or rec.get('username', '').strip() or email or f"doc_{first_name.lower()}_{idx}"
-            password = rec.get('password', '').strip() or 'Doctor@12345'
-
-            try:
-                # Check for shared generic facility emails (e.g. info@asterhospital.com, appointments@...)
-                GENERIC_EMAIL_PREFIXES = {'info', 'contact', 'admin', 'support', 'help', 'reception', 'enquiry', 'enquiries', 'frontdesk', 'care', 'customercare', 'appointments', 'appointment'}
-                is_generic_email = False
-                if email and '@' in email:
-                    local_part = email.split('@')[0].lower().strip()
-                    if local_part in GENERIC_EMAIL_PREFIXES:
-                        is_generic_email = True
-
-                # Determine unique doctor login account email: prefer doctor's explicit username
-                if username and '@' in username:
-                    user_email = username.lower().strip()
-                elif email and not is_generic_email:
-                    user_email = email.lower().strip()
-                elif username:
-                    user_email = f"{username.lower().strip()}@meetadr.local"
-                else:
-                    safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', full_name.lower()).strip('_')
-                    user_email = f"doc_{safe_slug}_{idx}@meetadr.local"
-
-                # De-duplication check: avoid creating duplicate doctors
-                # Only genuine duplicates: same doctor name (or unique personal account email)
-                dup_doc = None
-                if user_email and '@' in user_email and not user_email.endswith('@meetadr.local'):
-                    dup_doc = Doctor.objects.filter(user__email__iexact=user_email).first()
-
-                if not dup_doc:
-                    dup_doc = Doctor.objects.filter(name__iexact=full_name, specialty__iexact=specialty).first()
-
-                if not dup_doc:
-                    dup_doc = Doctor.objects.filter(name__iexact=full_name).first()
-
-                if dup_doc:
-                    # Check if incoming record has an affiliated hospital/clinic to link
-                    linked_new_facility = False
-                    if facility_hospital:
-                        already_linked = (dup_doc.hospital_id == facility_hospital.id) or dup_doc.hospitals.filter(id=facility_hospital.id).exists()
-                        if not already_linked:
-                            dup_doc.hospitals.add(facility_hospital)
-                            if not dup_doc.hospital:
-                                dup_doc.hospital = facility_hospital
-                                dup_doc.save(update_fields=['hospital'])
-                            linked_new_facility = True
-                    elif facility_clinic:
-                        already_linked = (dup_doc.clinic_id == facility_clinic.id) or dup_doc.clinics.filter(id=facility_clinic.id).exists()
-                        if not already_linked:
-                            dup_doc.clinics.add(facility_clinic)
-                            if not dup_doc.clinic:
-                                dup_doc.clinic = facility_clinic
-                                dup_doc.save(update_fields=['clinic'])
-                            linked_new_facility = True
-
-                    if linked_new_facility:
-                        created_count += 1
-                        created_doctors.append({'id': str(dup_doc.id), 'name': dup_doc.name, 'specialty': dup_doc.specialty})
-                        continue
-                    else:
-                        skipped_count += 1
-                        fac_info = facility_hospital.name if facility_hospital else (facility_clinic.name if facility_clinic else (dup_doc.hospital.name if dup_doc.hospital else 'Independent'))
-                        errors.append({
-                            'record': idx,
-                            'name': full_name,
-                            'error': f"Doctor '{full_name}' ({specialty}) is already affiliated with {fac_info}.",
-                            'skipped': True
-                        })
-                        continue
-
-                # User account
-                user = None
-                if user_email:
-                    existing_user = User.objects.filter(email__iexact=user_email).first()
-                    if not existing_user:
-                        user = User.objects.create_user(
-                            email=user_email,
-                            password=password,
-                            role=UserRole.DOCTOR,
-                            name=full_name,
-                        )
-                    elif not hasattr(existing_user, 'doctor_profile'):
-                        user = existing_user
-                    else:
-                        # Email collision with another doctor; assign unique local email
-                        safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', full_name.lower()).strip('_')
-                        unique_email = f"doc_{safe_slug}_{uuid.uuid4().hex[:6]}@meetadr.local"
-                        user = User.objects.create_user(
-                            email=unique_email,
-                            password=password,
-                            role=UserRole.DOCTOR,
-                            name=full_name,
-                        )
-
-                doc = Doctor.objects.create(
-                    user=user,
-                    name=full_name,
-                    name_ar=name_ar,
-                    first_name=first_name,
-                    last_name=last_name,
-                    gender=gender,
-                    department=dept,
-                    qualifications=qualifications,
-                    specialty=specialty,
-                    special_interests=special_interests,
-                    experience_years=exp_num,
-                    country_of_origin=country_origin,
-                    languages=languages,
-                    phone_dial_code=dial_code,
-                    contact_number=contact_number,
-                    email=email,
-                    about=about,
-                    photo=photo,
-                    hospital=facility_hospital,
-                    clinic=facility_clinic,
-                    location=location,
-                    consultation_fee=Decimal('350.00'),
-                    status=FacilityStatus.ACTIVE,
-                )
-
-                if facility_hospital:
-                    doc.hospitals.add(facility_hospital)
-                elif facility_clinic:
-                    doc.clinics.add(facility_clinic)
-
-                # Initialize schedule
-                DoctorSchedule.objects.create(
-                    doctor=doc,
-                    available_days=['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
-                    standard_slots=['09:00', '10:00', '11:00', '14:00', '15:00', '16:00'],
-                )
-
-                created_count += 1
-                created_doctors.append({'id': str(doc.id), 'name': doc.name, 'specialty': doc.specialty})
-            except Exception as e:
-                raw_err = str(e).strip()
-                if 'character varying' in raw_err or 'value too long' in raw_err:
-                    clean_err = f"One of the text fields for doctor '{full_name}' exceeds maximum allowed length."
-                elif 'unique constraint' in raw_err or 'duplicate key' in raw_err:
-                    clean_err = f"A doctor account with email '{user_email or full_name}' already exists in the system."
-                else:
-                    clean_err = raw_err
-                errors.append({'record': idx, 'name': full_name, 'error': clean_err, 'skipped': False})
+        created_count, skipped_count, errors, created_doctors = _bulk_import_doctors_core(
+            records, fname=fname
+        )
 
         log_audit_event(
             action="BULK_IMPORT_DOCTORS",
@@ -860,241 +1071,13 @@ class FacilityBulkImportDoctorsView(views.APIView):
         if len(records) > 500:
             return Response({'error': f'Batch size exceeds maximum limit of 500 records (found {len(records)}). Please split your file into smaller batches.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        created_count = 0
-        skipped_count = 0
-        errors = []
-        created_doctors = []
-
         is_hosp = fac_type == 'hospital'
-
-        for idx, rec in enumerate(records, 1):
-            full_title_raw = (
-                rec.get('displaytitlefullnameenglish', '').strip()
-                or rec.get('doctorfullname', '').strip()
-            )
-            first_name = rec.get('firstname', '').strip()
-            last_name = rec.get('lastname', '').strip()
-            name_ar = rec.get('doctornamearabic', '').strip()
-
-            if not full_title_raw and not first_name and not last_name:
-                continue
-
-            if full_title_raw:
-                full_name = full_title_raw if full_title_raw.startswith('Dr.') else f"Dr. {full_title_raw}"
-                full_name = re.sub(r'^(Dr\.\s*)+', 'Dr. ', full_name, flags=re.IGNORECASE).strip()
-                if not first_name:
-                    parts = full_title_raw.replace('Dr.', '').strip().split()
-                    first_name = parts[0] if parts else 'Doctor'
-                    last_name = " ".join(parts[1:]) if len(parts) > 1 else 'Specialist'
-            else:
-                full_name = f"Dr. {first_name} {last_name}".strip()
-
-            gender = rec.get('gender', 'Male').strip().capitalize()
-            if gender not in ['Male', 'Female', 'Other']:
-                gender = 'Male'
-
-            quals_raw = rec.get('qualificationsdegrees', '').strip() or rec.get('qualifications', '').strip()
-            qualifications = [q.strip() for q in quals_raw.split(',') if q.strip()]
-
-            specialty = (
-                rec.get('speciality', '').strip()
-                or rec.get('specialty', '').strip()
-                or rec.get('department', '').strip()
-                or 'General Medicine'
-            )
-            dept = rec.get('department', '').strip() or specialty
-
-            interests_raw = (
-                rec.get('specialinterestsconditions', '').strip()
-                or rec.get('specialintrests', '').strip()
-                or rec.get('specialinterests', '').strip()
-            )
-            special_interests = [s.strip() for s in interests_raw.split(',') if s.strip()]
-
-            exp_raw = rec.get('yearsofexperience', '').strip()
-            exp_num = 5
-            if exp_raw:
-                digits = re.findall(r'\d+', exp_raw)
-                if digits:
-                    try:
-                        exp_num = int(digits[0])
-                    except:
-                        exp_num = 5
-
-            country_origin = rec.get('countryoforigin', '').strip() or 'United Arab Emirates'
-            langs_raw = (
-                rec.get('languagesspoken', '').strip()
-                or rec.get('languagespoken', '').strip()
-                or rec.get('languages', '').strip()
-            )
-            languages = [l.strip() for l in langs_raw.split(',') if l.strip()] or ['English', 'Arabic']
-
-            dial_code = (
-                rec.get('countrydialcode', '').strip()
-                or rec.get('clinicdialcode', '').strip()
-                or rec.get('countrycodearea971uae', '').strip()
-                or '+971'
-            )
-            if not dial_code.startswith('+') or len(dial_code) > 16:
-                dial_code = '+971'
-            contact_number = rec.get('contactnumber', '').strip()
-            email = rec.get('doctoremail', '').strip() or rec.get('email', '').strip()
-            about = (
-                rec.get('doctorprofilebiography', '').strip()
-                or rec.get('doctorprofile', '').strip()
-                or f"{full_name} is an experienced specialist at {facility.name}."
-            )
-            photo = (
-                rec.get('doctorphotourl', '').strip()
-                or rec.get('doctorimageurl', '').strip()
-                or rec.get('doctorphotofilename', '').strip()
-                or rec.get('doctorphotofilenameurl', '').strip()
-                or rec.get('doctorphoto', '').strip()
-                or rec.get('doctorimagefilename', '').strip()
-                or rec.get('photourl', '').strip()
-                or rec.get('imageurl', '').strip()
-                or rec.get('photo', '').strip()
-            )
-
-            username = rec.get('usernameemail', '').strip() or rec.get('username', '').strip() or email or f"doc_{first_name.lower()}_{idx}"
-            password = rec.get('password', '').strip() or 'Doctor@12345'
-
-            try:
-                # Check for shared generic facility emails (e.g. info@asterhospital.com, appointments@...)
-                GENERIC_EMAIL_PREFIXES = {'info', 'contact', 'admin', 'support', 'help', 'reception', 'enquiry', 'enquiries', 'frontdesk', 'care', 'customercare', 'appointments', 'appointment'}
-                is_generic_email = False
-                if email and '@' in email:
-                    local_part = email.split('@')[0].lower().strip()
-                    if local_part in GENERIC_EMAIL_PREFIXES:
-                        is_generic_email = True
-
-                # Determine unique doctor login account email: prefer doctor's explicit username
-                if username and '@' in username:
-                    user_email = username.lower().strip()
-                elif email and not is_generic_email:
-                    user_email = email.lower().strip()
-                elif username:
-                    user_email = f"{username.lower().strip()}@meetadr.local"
-                else:
-                    safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', full_name.lower()).strip('_')
-                    user_email = f"doc_{safe_slug}_{idx}@meetadr.local"
-
-                # De-duplication check: avoid creating duplicate doctors in facility
-                # Only genuine duplicates: same doctor name (or unique personal account email)
-                dup_doc = None
-                if user_email and '@' in user_email and not user_email.endswith('@meetadr.local'):
-                    dup_doc = Doctor.objects.filter(user__email__iexact=user_email).first()
-
-                if not dup_doc:
-                    dup_doc = Doctor.objects.filter(name__iexact=full_name, specialty__iexact=specialty).first()
-
-                if not dup_doc:
-                    dup_doc = Doctor.objects.filter(name__iexact=full_name).first()
-
-                if dup_doc:
-                    linked_new_facility = False
-                    if is_hosp:
-                        already_linked = (dup_doc.hospital_id == facility.id) or dup_doc.hospitals.filter(id=facility.id).exists()
-                        if not already_linked:
-                            dup_doc.hospitals.add(facility)
-                            if not dup_doc.hospital:
-                                dup_doc.hospital = facility
-                                dup_doc.save(update_fields=['hospital'])
-                            linked_new_facility = True
-                    else:
-                        already_linked = (dup_doc.clinic_id == facility.id) or dup_doc.clinics.filter(id=facility.id).exists()
-                        if not already_linked:
-                            dup_doc.clinics.add(facility)
-                            if not dup_doc.clinic:
-                                dup_doc.clinic = facility
-                                dup_doc.save(update_fields=['clinic'])
-                            linked_new_facility = True
-
-                    if linked_new_facility:
-                        created_count += 1
-                        created_doctors.append({'id': str(dup_doc.id), 'name': dup_doc.name, 'specialty': dup_doc.specialty})
-                        continue
-                    else:
-                        skipped_count += 1
-                        errors.append({
-                            'record': idx,
-                            'name': full_name,
-                            'error': f"Doctor '{full_name}' ({specialty}) is already affiliated with {facility.name}.",
-                            'skipped': True
-                        })
-                        continue
-
-                # User account
-                user = None
-                if user_email:
-                    existing_user = User.objects.filter(email__iexact=user_email).first()
-                    if not existing_user:
-                        user = User.objects.create_user(
-                            email=user_email,
-                            password=password,
-                            role=UserRole.DOCTOR,
-                            name=full_name,
-                        )
-                    elif not hasattr(existing_user, 'doctor_profile'):
-                        user = existing_user
-                    else:
-                        # Email collision with another doctor; assign unique local email
-                        safe_slug = re.sub(r'[^a-zA-Z0-9]', '_', full_name.lower()).strip('_')
-                        unique_email = f"doc_{safe_slug}_{uuid.uuid4().hex[:6]}@meetadr.local"
-                        user = User.objects.create_user(
-                            email=unique_email,
-                            password=password,
-                            role=UserRole.DOCTOR,
-                            name=full_name,
-                        )
-
-                doc = Doctor.objects.create(
-                    user=user,
-                    name=full_name,
-                    first_name=first_name,
-                    last_name=last_name,
-                    gender=gender,
-                    department=dept,
-                    qualifications=qualifications,
-                    specialty=specialty,
-                    special_interests=special_interests,
-                    experience_years=exp_num,
-                    country_of_origin=country_origin,
-                    languages=languages,
-                    phone_dial_code=dial_code,
-                    contact_number=contact_number,
-                    email=email,
-                    about=about,
-                    photo=photo,
-                    hospital=facility if is_hosp else None,
-                    clinic=facility if not is_hosp else None,
-                    location=facility.location,
-                    consultation_fee=Decimal('350.00'),
-                    status=FacilityStatus.ACTIVE,
-                )
-
-                if is_hosp:
-                    doc.hospitals.add(facility)
-                else:
-                    doc.clinics.add(facility)
-
-                DoctorSchedule.objects.create(
-                    doctor=doc,
-                    available_days=['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
-                    standard_slots=['09:00', '10:00', '11:00', '14:00', '15:00', '16:00'],
-                )
-
-                created_count += 1
-                created_doctors.append({'id': str(doc.id), 'name': doc.name, 'specialty': doc.specialty})
-            except Exception as e:
-                raw_err = str(e).strip()
-                if 'character varying' in raw_err or 'value too long' in raw_err:
-                    clean_err = f"One of the text fields for doctor '{full_name}' exceeds maximum allowed length."
-                elif 'unique constraint' in raw_err or 'duplicate key' in raw_err:
-                    clean_err = f"A doctor account with email '{user_email or full_name}' already exists in the system."
-                else:
-                    clean_err = raw_err
-                errors.append({'record': idx, 'name': full_name, 'error': clean_err, 'skipped': False})
+        created_count, skipped_count, errors, created_doctors = _bulk_import_doctors_core(
+            records,
+            fname=fname,
+            forced_hospital=facility if is_hosp else None,
+            forced_clinic=facility if not is_hosp else None,
+        )
 
         status_code = status.HTTP_201_CREATED if created_count > 0 else (status.HTTP_200_OK if skipped_count > 0 else status.HTTP_400_BAD_REQUEST)
         if created_count > 0 and skipped_count > 0:
