@@ -1,7 +1,7 @@
 """Doctor Directory, Filtering, and Slot Availability Views."""
 import uuid
 from datetime import datetime, date
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from rest_framework import generics, views, status
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
@@ -13,6 +13,7 @@ from apps.doctors.serializers import (
     DoctorListSerializer,
     DoctorDetailSerializer,
     DoctorPublicReviewSerializer,
+    optimize_doctor_list_queryset,
 )
 from rest_framework.pagination import PageNumberPagination
 
@@ -65,14 +66,23 @@ class DoctorListView(generics.ListAPIView):
 
     def get_queryset(self):
         # Strict security constraint: only active doctors affiliated with active facilities
-        queryset = Doctor.objects.filter(
-            status=FacilityStatus.ACTIVE
-        ).filter(
-            Q(hospital__isnull=False, hospital__status=FacilityStatus.ACTIVE) |
-            Q(hospitals__status=FacilityStatus.ACTIVE) |
-            Q(clinic__isnull=False, clinic__status=FacilityStatus.ACTIVE) |
-            Q(clinics__status=FacilityStatus.ACTIVE)
-        ).distinct().select_related('hospital', 'clinic', 'schedule').prefetch_related('hospitals', 'clinics')
+        # Use Exists() subqueries instead of M2M joins + DISTINCT to avoid sorting wide photo/text columns.
+        active_hosp_m2m = Doctor.hospitals.through.objects.filter(
+            doctor_id=OuterRef('pk'), hospital__status=FacilityStatus.ACTIVE
+        )
+        active_clinic_m2m = Doctor.clinics.through.objects.filter(
+            doctor_id=OuterRef('pk'), clinic__status=FacilityStatus.ACTIVE
+        )
+        queryset = optimize_doctor_list_queryset(
+            Doctor.objects.filter(
+                status=FacilityStatus.ACTIVE
+            ).filter(
+                Q(hospital__isnull=False, hospital__status=FacilityStatus.ACTIVE) |
+                Exists(active_hosp_m2m) |
+                Q(clinic__isnull=False, clinic__status=FacilityStatus.ACTIVE) |
+                Exists(active_clinic_m2m)
+            )
+        )
 
         params = self.request.query_params
 
@@ -91,7 +101,10 @@ class DoctorListView(generics.ListAPIView):
         if hospital_id and hospital_id.lower() != 'all':
             try:
                 valid_uuid = uuid.UUID(str(hospital_id).strip())
-                queryset = queryset.filter(Q(hospital_id=valid_uuid) | Q(hospitals__id=valid_uuid)).distinct()
+                hosp_match = Doctor.hospitals.through.objects.filter(
+                    doctor_id=OuterRef('pk'), hospital_id=valid_uuid
+                )
+                queryset = queryset.filter(Q(hospital_id=valid_uuid) | Exists(hosp_match))
             except (ValueError, AttributeError):
                 return queryset.none()
 
@@ -100,7 +113,10 @@ class DoctorListView(generics.ListAPIView):
         if clinic_id and clinic_id.lower() != 'all':
             try:
                 valid_uuid = uuid.UUID(str(clinic_id).strip())
-                queryset = queryset.filter(Q(clinic_id=valid_uuid) | Q(clinics__id=valid_uuid)).distinct()
+                clinic_match = Doctor.clinics.through.objects.filter(
+                    doctor_id=OuterRef('pk'), clinic_id=valid_uuid
+                )
+                queryset = queryset.filter(Q(clinic_id=valid_uuid) | Exists(clinic_match))
             except (ValueError, AttributeError):
                 return queryset.none()
 
@@ -123,15 +139,23 @@ class DoctorListView(generics.ListAPIView):
         search = params.get('search')
         if search:
             q = search.strip()
+            hosp_search_m2m = Doctor.hospitals.through.objects.filter(
+                doctor_id=OuterRef('pk'), hospital__name__icontains=q
+            )
+            clinic_search_m2m = Doctor.clinics.through.objects.filter(
+                doctor_id=OuterRef('pk'), clinic__name__icontains=q
+            )
             queryset = queryset.filter(
                 Q(name__icontains=q) |
                 Q(name_ar__icontains=q) |
                 Q(specialty__icontains=q) |
                 Q(location__icontains=q) |
                 Q(hospital__name__icontains=q) |
+                Exists(hosp_search_m2m) |
                 Q(clinic__name__icontains=q) |
+                Exists(clinic_search_m2m) |
                 Q(about__icontains=q)
-            ).distinct()
+            )
 
         return queryset.order_by('-rating', 'name')
 
@@ -141,12 +165,20 @@ class DoctorDetailView(generics.RetrieveAPIView):
     serializer_class = DoctorDetailSerializer
 
     def get_queryset(self):
+        active_hosp_m2m = Doctor.hospitals.through.objects.filter(
+            doctor_id=OuterRef('pk'), hospital__status=FacilityStatus.ACTIVE
+        )
+        active_clinic_m2m = Doctor.clinics.through.objects.filter(
+            doctor_id=OuterRef('pk'), clinic__status=FacilityStatus.ACTIVE
+        )
         return Doctor.objects.filter(
             status=FacilityStatus.ACTIVE
         ).filter(
             Q(hospital__isnull=False, hospital__status=FacilityStatus.ACTIVE) |
-            Q(clinic__isnull=False, clinic__status=FacilityStatus.ACTIVE)
-        ).select_related('hospital', 'clinic', 'schedule')
+            Exists(active_hosp_m2m) |
+            Q(clinic__isnull=False, clinic__status=FacilityStatus.ACTIVE) |
+            Exists(active_clinic_m2m)
+        ).select_related('hospital', 'clinic', 'schedule').prefetch_related('hospitals', 'clinics')
 
 class DoctorAvailabilityView(views.APIView):
     """

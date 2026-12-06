@@ -1,8 +1,33 @@
 """Doctor Directory and Availability Serializers."""
+from django.db.models import Prefetch
 from rest_framework import serializers
-from apps.facilities.models import FacilityStatus
+from apps.facilities.models import Hospital, Clinic, FacilityStatus
 from apps.doctors.models import Doctor, DoctorSchedule
 from apps.facilities.serializers import HospitalListSerializer, ClinicListSerializer
+
+DOCTOR_LIST_ONLY_FIELDS = (
+    'id', 'name', 'name_ar', 'photo', 'specialty', 'special_interests',
+    'experience_years', 'experience_text', 'experience_text_ar',
+    'rating', 'review_count', 'location', 'consultation_fee', 'status',
+    'about', 'about_ar', 'education', 'first_name', 'last_name', 'gender',
+    'department', 'qualifications', 'country_of_origin', 'languages',
+    'phone_dial_code', 'contact_number', 'email', 'created_at', 'updated_at',
+    'hospital_id', 'clinic_id',
+    'hospital__id', 'hospital__name', 'hospital__name_ar', 'hospital__location',
+    'clinic__id', 'clinic__name', 'clinic__name_ar', 'clinic__location',
+    'schedule__id', 'schedule__available_days', 'schedule__standard_slots',
+    'schedule__slot_duration_minutes',
+)
+
+
+def optimize_doctor_list_queryset(queryset):
+    """Avoid loading multi-megabyte Hospital/Clinic base64 photos or N+1 M2M queries in doctor listings."""
+    return queryset.select_related('hospital', 'clinic', 'schedule').only(
+        *DOCTOR_LIST_ONLY_FIELDS
+    ).prefetch_related(
+        Prefetch('hospitals', queryset=Hospital.objects.only('id', 'name', 'name_ar', 'location')),
+        Prefetch('clinics', queryset=Clinic.objects.only('id', 'name', 'name_ar', 'location')),
+    )
 
 VALID_WEEKDAYS = {
     'Monday',
@@ -164,7 +189,6 @@ class DoctorListSerializer(serializers.ModelSerializer):
                 'name': obj.hospital.name,
                 'name_ar': obj.hospital.name_ar,
                 'location': obj.hospital.location,
-                'photo': obj.hospital.photo or '',
                 'is_primary': True,
             }
         for h in obj.hospitals.all():
@@ -175,7 +199,6 @@ class DoctorListSerializer(serializers.ModelSerializer):
                     'name': h.name,
                     'name_ar': h.name_ar,
                     'location': h.location,
-                    'photo': h.photo or '',
                     'is_primary': False,
                 }
         return list(hospitals_dict.values())
@@ -188,7 +211,6 @@ class DoctorListSerializer(serializers.ModelSerializer):
                 'name': obj.clinic.name,
                 'name_ar': obj.clinic.name_ar,
                 'location': obj.clinic.location,
-                'photo': obj.clinic.photo or '',
                 'is_primary': True,
             }
         for c in obj.clinics.all():
@@ -199,7 +221,6 @@ class DoctorListSerializer(serializers.ModelSerializer):
                     'name': c.name,
                     'name_ar': c.name_ar,
                     'location': c.location,
-                    'photo': c.photo or '',
                     'is_primary': False,
                 }
         return list(clinics_dict.values())

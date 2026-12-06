@@ -1,6 +1,6 @@
 """Views for facility-scoped doctor roster management and IDOR protection."""
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.db.models.deletion import ProtectedError
 from rest_framework import generics, views, status
 from rest_framework.response import Response
@@ -10,6 +10,7 @@ from apps.accounts.permissions import IsFacilityAdmin
 from apps.doctors.models import Doctor, DoctorSchedule
 from apps.facilities.models import FacilityStatus
 from apps.facilities.facility_views import get_facility_for_user
+from apps.doctors.serializers import optimize_doctor_list_queryset
 from apps.doctors.facility_serializers import (
     FacilityDoctorSerializer,
     FacilityDoctorStatusSerializer
@@ -40,11 +41,13 @@ class FacilityDoctorListCreateView(generics.ListCreateAPIView):
         fac_type, facility = self.get_facility()
 
         if fac_type == 'hospital':
-            queryset = Doctor.objects.filter(hospital=facility)
+            m2m_match = Doctor.hospitals.through.objects.filter(doctor_id=OuterRef('pk'), hospital=facility)
+            queryset = Doctor.objects.filter(Q(hospital=facility) | Exists(m2m_match))
         else:
-            queryset = Doctor.objects.filter(clinic=facility)
+            m2m_match = Doctor.clinics.through.objects.filter(doctor_id=OuterRef('pk'), clinic=facility)
+            queryset = Doctor.objects.filter(Q(clinic=facility) | Exists(m2m_match))
 
-        queryset = queryset.select_related('hospital', 'clinic', 'schedule')
+        queryset = optimize_doctor_list_queryset(queryset)
 
         status_param = self.request.query_params.get('status')
         if status_param and status_param.lower() != 'all':

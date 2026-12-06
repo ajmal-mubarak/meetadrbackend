@@ -1,6 +1,6 @@
 """Platform Administrator Doctor Management Views."""
 import uuid
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from rest_framework import generics, views, status
 from rest_framework.response import Response
 from rest_framework.exceptions import NotFound
@@ -13,6 +13,7 @@ from apps.doctors.serializers import (
     AdminDoctorListSerializer,
     AdminDoctorCreateSerializer,
     AdminDoctorStatusUpdateSerializer,
+    optimize_doctor_list_queryset,
 )
 from apps.audit.utils import log_audit_event
 
@@ -62,9 +63,7 @@ class AdminDoctorListView(generics.ListCreateAPIView):
         return Response(output_serializer.data, status=status.HTTP_201_CREATED)
 
     def get_queryset(self):
-        queryset = Doctor.objects.all().select_related(
-            'hospital', 'clinic', 'schedule'
-        )
+        queryset = optimize_doctor_list_queryset(Doctor.objects.all())
 
         status_param = self.request.query_params.get('status')
         if status_param and status_param.lower() != 'all':
@@ -81,18 +80,31 @@ class AdminDoctorListView(generics.ListCreateAPIView):
             else:
                 try:
                     fac_uuid = uuid.UUID(facility_param)
-                    queryset = queryset.filter(Q(hospital_id=fac_uuid) | Q(clinic_id=fac_uuid))
+                    hosp_m2m = Doctor.hospitals.through.objects.filter(doctor_id=OuterRef('pk'), hospital_id=fac_uuid)
+                    clinic_m2m = Doctor.clinics.through.objects.filter(doctor_id=OuterRef('pk'), clinic_id=fac_uuid)
+                    queryset = queryset.filter(
+                        Q(hospital_id=fac_uuid) | Exists(hosp_m2m) | Q(clinic_id=fac_uuid) | Exists(clinic_m2m)
+                    )
                 except (ValueError, TypeError):
-                    queryset = queryset.filter(Q(hospital__name__iexact=facility_param) | Q(clinic__name__iexact=facility_param))
+                    hosp_name_m2m = Doctor.hospitals.through.objects.filter(doctor_id=OuterRef('pk'), hospital__name__iexact=facility_param)
+                    clinic_name_m2m = Doctor.clinics.through.objects.filter(doctor_id=OuterRef('pk'), clinic__name__iexact=facility_param)
+                    queryset = queryset.filter(
+                        Q(hospital__name__iexact=facility_param) | Exists(hosp_name_m2m) |
+                        Q(clinic__name__iexact=facility_param) | Exists(clinic_name_m2m)
+                    )
 
         search = self.request.query_params.get('search')
         if search:
             q = search.strip()
+            hosp_search_m2m = Doctor.hospitals.through.objects.filter(doctor_id=OuterRef('pk'), hospital__name__icontains=q)
+            clinic_search_m2m = Doctor.clinics.through.objects.filter(doctor_id=OuterRef('pk'), clinic__name__icontains=q)
             filter_q = (
                 Q(name__icontains=q) |
                 Q(specialty__icontains=q) |
                 Q(hospital__name__icontains=q) |
+                Exists(hosp_search_m2m) |
                 Q(clinic__name__icontains=q) |
+                Exists(clinic_search_m2m) |
                 Q(location__icontains=q)
             )
             try:
