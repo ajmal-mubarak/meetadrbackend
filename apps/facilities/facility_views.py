@@ -513,6 +513,9 @@ class AdminProviderListView(views.APIView):
 
 
 
+        from apps.appointments.models import FacilityReview
+        from apps.doctors.models import Doctor
+
         if not provider_type or provider_type.lower() in ['all', 'hospital']:
 
             hosp_qs = Hospital.objects.all().select_related('admin_user')
@@ -527,17 +530,30 @@ class AdminProviderListView(views.APIView):
 
                 hosp_qs = hosp_qs.filter(Q(name__icontains=q) | Q(location__icontains=q))
 
-
+            hosp_qs = hosp_qs.annotate(
+                avg_rating_val=Avg('reviews__rating'),
+                total_reviews_val=Count('reviews'),
+            )
+            prim_doc_counts = dict(
+                Doctor.objects.filter(hospital__isnull=False)
+                .values('hospital_id')
+                .annotate(c=Count('id'))
+                .values_list('hospital_id', 'c')
+            )
+            m2m_doc_counts = dict(
+                Doctor.hospitals.through.objects
+                .values('hospital_id')
+                .annotate(c=Count('doctor_id', distinct=True))
+                .values_list('hospital_id', 'c')
+            )
 
             for h in hosp_qs:
 
-                rev_agg = h.reviews.aggregate(avg=Avg('rating'), count=Count('id'))
+                avg_val = h.avg_rating_val
 
-                avg_val = rev_agg.get('avg')
+                total_revs = h.total_reviews_val or 0
 
-                total_revs = rev_agg.get('count') or 0
-
-                doc_count = h.doctors.count()
+                doc_count = max(prim_doc_counts.get(h.id, 0), m2m_doc_counts.get(h.id, 0))
 
 
 
@@ -623,17 +639,30 @@ class AdminProviderListView(views.APIView):
 
                 clinic_qs = clinic_qs.filter(Q(name__icontains=q) | Q(location__icontains=q))
 
-
+            clinic_qs = clinic_qs.annotate(
+                avg_rating_val=Avg('reviews__rating'),
+                total_reviews_val=Count('reviews'),
+            )
+            prim_c_counts = dict(
+                Doctor.objects.filter(clinic__isnull=False)
+                .values('clinic_id')
+                .annotate(c=Count('id'))
+                .values_list('clinic_id', 'c')
+            )
+            m2m_c_counts = dict(
+                Doctor.clinics.through.objects
+                .values('clinic_id')
+                .annotate(c=Count('doctor_id', distinct=True))
+                .values_list('clinic_id', 'c')
+            )
 
             for c in clinic_qs:
 
-                rev_agg = c.reviews.aggregate(avg=Avg('rating'), count=Count('id'))
+                avg_val = c.avg_rating_val
 
-                avg_val = rev_agg.get('avg')
+                total_revs = c.total_reviews_val or 0
 
-                total_revs = rev_agg.get('count') or 0
-
-                doc_count = c.doctors.count()
+                doc_count = max(prim_c_counts.get(c.id, 0), m2m_c_counts.get(c.id, 0))
 
 
 

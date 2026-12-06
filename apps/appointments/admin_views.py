@@ -44,7 +44,12 @@ class AdminBookingListView(generics.ListAPIView):
         queryset = Appointment.objects.all().select_related(
             'doctor', 'doctor__hospital', 'doctor__clinic',
             'hospital', 'clinic', 'booked_by', 'patient_profile',
-            'dependent', 'cancelled_by_user', 'review'
+            'dependent', 'cancelled_by_user', 'review', 'facility_review'
+        ).defer(
+            'hospital__photo', 'hospital__logo', 'hospital__about', 'hospital__about_ar',
+            'clinic__photo', 'clinic__logo', 'clinic__about', 'clinic__about_ar',
+            'doctor__hospital__photo', 'doctor__hospital__logo', 'doctor__hospital__about', 'doctor__hospital__about_ar',
+            'doctor__clinic__photo', 'doctor__clinic__logo', 'doctor__clinic__about', 'doctor__clinic__about_ar',
         )
 
         status_param = self.request.query_params.get('status')

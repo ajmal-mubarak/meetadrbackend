@@ -1,5 +1,5 @@
 """Hospital, Clinic, Department, and Medical Conditions Public Discovery Views."""
-from django.db.models import Q, Count
+from django.db.models import Avg, Count, Prefetch, Q
 from rest_framework import generics, views, status
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
@@ -31,12 +31,12 @@ class HospitalListView(generics.ListAPIView):
         queryset = Hospital.objects.filter(
             status=FacilityStatus.ACTIVE
         ).annotate(
-            doctor_count=Count(
-                'doctors',
-                filter=Q(doctors__status=FacilityStatus.ACTIVE),
-                distinct=True
-            )
-        ).prefetch_related('doctors')
+            avg_rating_val=Avg('reviews__rating'),
+            total_reviews_val=Count('reviews'),
+        ).prefetch_related(
+            Prefetch('doctors', queryset=Doctor.objects.filter(status=FacilityStatus.ACTIVE).only('id', 'hospital_id', 'specialty')),
+            Prefetch('affiliated_doctors', queryset=Doctor.objects.filter(status=FacilityStatus.ACTIVE).only('id', 'specialty')),
+        )
 
         # Filter by location
         location = self.request.query_params.get('location')
@@ -101,12 +101,12 @@ class ClinicListView(generics.ListAPIView):
         queryset = Clinic.objects.filter(
             status=FacilityStatus.ACTIVE
         ).annotate(
-            doctor_count=Count(
-                'doctors',
-                filter=Q(doctors__status=FacilityStatus.ACTIVE),
-                distinct=True
-            )
-        ).prefetch_related('doctors')
+            avg_rating_val=Avg('reviews__rating'),
+            total_reviews_val=Count('reviews'),
+        ).prefetch_related(
+            Prefetch('doctors', queryset=Doctor.objects.filter(status=FacilityStatus.ACTIVE).only('id', 'clinic_id', 'specialty')),
+            Prefetch('affiliated_doctors', queryset=Doctor.objects.filter(status=FacilityStatus.ACTIVE).only('id', 'specialty')),
+        )
 
         # Filter by location
         location = self.request.query_params.get('location')

@@ -40,6 +40,11 @@ class HospitalListSerializer(serializers.ModelSerializer):
         ]
 
     def get_doctor_count(self, obj):
+        if hasattr(obj, '_prefetched_objects_cache') and 'affiliated_doctors' in obj._prefetched_objects_cache:
+            ids = {d.id for d in obj.affiliated_doctors.all()}
+            if 'doctors' in obj._prefetched_objects_cache:
+                ids.update(d.id for d in obj.doctors.all())
+            return len(ids)
         if hasattr(obj, 'doctor_count'):
             return obj.doctor_count
         return Doctor.objects.filter(status=FacilityStatus.ACTIVE).filter(
@@ -47,6 +52,11 @@ class HospitalListSerializer(serializers.ModelSerializer):
         ).distinct().count()
 
     def get_specialties(self, obj):
+        if hasattr(obj, '_prefetched_objects_cache') and 'doctors' in obj._prefetched_objects_cache:
+            specs = {d.specialty for d in obj.doctors.all() if d.specialty}
+            if 'affiliated_doctors' in obj._prefetched_objects_cache:
+                specs.update(d.specialty for d in obj.affiliated_doctors.all() if d.specialty)
+            return sorted(specs)
         return sorted(list(set(
             Doctor.objects.filter(status=FacilityStatus.ACTIVE).filter(
                 Q(hospital=obj) | Q(hospitals=obj)
@@ -58,6 +68,10 @@ class HospitalListSerializer(serializers.ModelSerializer):
         Compute real average rating from verified patient FacilityReview records.
         Returns None if no verified reviews exist yet.
         """
+        if hasattr(obj, 'total_reviews_val'):
+            if not obj.total_reviews_val:
+                return None
+            return round(float(obj.avg_rating_val or 0.0), 1)
         agg = obj.reviews.aggregate(
             avg_rating=Avg('rating'),
             count=Count('id')
@@ -69,6 +83,8 @@ class HospitalListSerializer(serializers.ModelSerializer):
         return round(float(avg_rating), 1)
 
     def get_total_reviews(self, obj):
+        if hasattr(obj, 'total_reviews_val'):
+            return obj.total_reviews_val or 0
         return obj.reviews.count()
 
 class HospitalDetailSerializer(HospitalListSerializer):
@@ -103,6 +119,11 @@ class ClinicListSerializer(serializers.ModelSerializer):
         ]
 
     def get_doctor_count(self, obj):
+        if hasattr(obj, '_prefetched_objects_cache') and 'affiliated_doctors' in obj._prefetched_objects_cache:
+            ids = {d.id for d in obj.affiliated_doctors.all()}
+            if 'doctors' in obj._prefetched_objects_cache:
+                ids.update(d.id for d in obj.doctors.all())
+            return len(ids)
         if hasattr(obj, 'doctor_count'):
             return obj.doctor_count
         return Doctor.objects.filter(status=FacilityStatus.ACTIVE).filter(
@@ -110,6 +131,10 @@ class ClinicListSerializer(serializers.ModelSerializer):
         ).distinct().count()
 
     def get_avg_rating(self, obj):
+        if hasattr(obj, 'total_reviews_val'):
+            if not obj.total_reviews_val:
+                return None
+            return round(float(obj.avg_rating_val or 0.0), 1)
         agg = obj.reviews.aggregate(
             avg_rating=Avg('rating'),
             count=Count('id')
@@ -121,6 +146,8 @@ class ClinicListSerializer(serializers.ModelSerializer):
         return round(float(avg_rating), 1)
 
     def get_total_reviews(self, obj):
+        if hasattr(obj, 'total_reviews_val'):
+            return obj.total_reviews_val or 0
         return obj.reviews.count()
 
 class ClinicDetailSerializer(ClinicListSerializer):
