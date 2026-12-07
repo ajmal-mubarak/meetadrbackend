@@ -9,7 +9,7 @@ import difflib
 import xml.etree.ElementTree as ET
 from decimal import Decimal
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.conf import settings
 from django.contrib.auth.hashers import get_hasher, make_password, PBKDF2PasswordHasher
 from django.http import HttpResponse, FileResponse
@@ -314,16 +314,24 @@ def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_cl
     created_doctors = []
 
     if forced_hospital is None and forced_clinic is None:
-        all_hospitals = list(Hospital.objects.all())
-        all_clinics = list(Clinic.objects.all())
+        all_hospitals = list(Hospital.objects.only('id', 'name', 'area', 'location'))
+        all_clinics = list(Clinic.objects.only('id', 'name', 'area', 'location'))
     else:
         all_hospitals = []
         all_clinics = []
 
     existing_doctors = list(
         Doctor.objects.select_related('user', 'hospital', 'clinic')
-        .prefetch_related('hospitals', 'clinics')
-        .all()
+        .only(
+            'id', 'name', 'specialty', 'user_id', 'hospital_id', 'clinic_id',
+            'user__id', 'user__email',
+            'hospital__id', 'hospital__name',
+            'clinic__id', 'clinic__name',
+        )
+        .prefetch_related(
+            Prefetch('hospitals', queryset=Hospital.objects.only('id')),
+            Prefetch('clinics', queryset=Clinic.objects.only('id')),
+        )
     )
     doc_by_name_spec = {}
     doc_by_name = {}
@@ -351,7 +359,7 @@ def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_cl
         doc_clinic_ids[d.id] = c_ids
 
     existing_user_map = {}
-    for u in User.objects.all():
+    for u in User.objects.only('id', 'email'):
         existing_user_map[u.email.lower()] = (u, u.id in doctor_user_ids)
 
     pw_cache = {}
@@ -377,6 +385,20 @@ def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_cl
         last_name = _normalize_whitespace(rec.get('lastname', ''))
 
         if not full_title_raw and not first_name and not last_name:
+            if any(k in rec for k in ('facilitynameenglish', 'facilitytype', 'hospitalclinicwellness')):
+                errors.append({
+                    'record': idx,
+                    'name': rec.get('facilitynameenglish') or rec.get('hospitalname') or 'Unknown',
+                    'error': "Missing Doctor Name fields (file looks like a Hospital/Facility spreadsheet — please use Bulk Import Healthcare Facilities).",
+                    'skipped': False,
+                })
+            else:
+                errors.append({
+                    'record': idx,
+                    'name': 'Missing Name',
+                    'error': "Missing required Doctor Name (First Name / Last Name / Display Title).",
+                    'skipped': False,
+                })
             continue
 
         if full_title_raw:
@@ -767,14 +789,66 @@ class AdminBulkImportHospitalsView(views.APIView):
         errors = []
         created_facilities = []
 
+        # Pre-load lightweight lookup sets to avoid per-row DB roundtrips & heavy photo blob reads
+        existing_hosp_names = {
+            _normalize_whitespace(n).lower(): (e or 'UAE')
+            for n, e in Hospital.objects.values_list('name', 'emirate')
+        }
+        existing_clinic_names = {
+            _normalize_whitespace(n).lower(): (e or 'UAE')
+            for n, e in Clinic.objects.values_list('name', 'emirate')
+        }
+        existing_hosp_emails = {
+            (me or '').lower(): (e or 'UAE')
+            for me, e in Hospital.objects.exclude(manager_email='').values_list('manager_email', 'emirate')
+        }
+        for ae, e in Hospital.objects.filter(admin_user__isnull=False).values_list('admin_user__email', 'emirate'):
+            if ae:
+                existing_hosp_emails[ae.lower()] = e or 'UAE'
+        existing_clinic_emails = {
+            (me or '').lower(): (e or 'UAE')
+            for me, e in Clinic.objects.exclude(manager_email='').values_list('manager_email', 'emirate')
+        }
+        for ae, e in Clinic.objects.filter(admin_user__isnull=False).values_list('admin_user__email', 'emirate'):
+            if ae:
+                existing_clinic_emails[ae.lower()] = e or 'UAE'
+        existing_phones = {
+            p: (e or 'UAE')
+            for p, e in Hospital.objects.exclude(phone='').values_list('phone', 'emirate')
+        }
+        for p, e in Clinic.objects.exclude(phone='').values_list('phone', 'emirate'):
+            if p:
+                existing_phones.setdefault(p, e or 'UAE')
+
+        existing_user_map = {
+            email.lower(): u
+            for email, u in ((u.email, u) for u in User.objects.only('id', 'email'))
+        }
+        pw_cache = {}
+
         for idx, rec in enumerate(records, 1):
-            h_name = (
-                rec.get('facilitynameenglish', '').strip()
-                or rec.get('hospitalname', '').strip()
-                or rec.get('facilityname', '').strip()
-                or rec.get('name', '').strip()
+            h_name = _normalize_whitespace(
+                rec.get('facilitynameenglish', '')
+                or rec.get('hospitalname', '')
+                or rec.get('facilityname', '')
+                or rec.get('name', '')
             )
             if not h_name:
+                if any(k in rec for k in ('firstname', 'lastname', 'doctorid', 'displaytitlefullnameenglish', 'doctorfullname')):
+                    doc_label = rec.get('displaytitlefullnameenglish') or f"{rec.get('firstname', '')} {rec.get('lastname', '')}".strip() or 'Unknown'
+                    errors.append({
+                        'record': idx,
+                        'name': doc_label,
+                        'error': "Missing 'Facility Name (English)' (this file looks like a Doctor template — please use Bulk Import Doctors instead).",
+                        'skipped': False,
+                    })
+                else:
+                    errors.append({
+                        'record': idx,
+                        'name': 'Missing Facility Name',
+                        'error': "Missing required 'Facility Name (English)' field.",
+                        'skipped': False,
+                    })
                 continue
 
             name_ar = rec.get('facilitynamearabic', '').strip()
@@ -903,37 +977,41 @@ class AdminBulkImportHospitalsView(views.APIView):
             password = rec.get('adminpassword', '').strip() or rec.get('password', '').strip() or 'Facility@12345'
 
             try:
-                user_email = mgr_email or (username if '@' in username else f"{username}@meetadr.local")
+                user_email = (mgr_email or (username if '@' in username else f"{username}@meetadr.local")).lower().strip()
 
-                # De-duplication check: avoid creating duplicate hospitals/clinics
-                dup_fac = Hospital.objects.filter(name__iexact=h_name).first() or Clinic.objects.filter(name__iexact=h_name).first()
-                if not dup_fac and user_email and '@' in user_email and not user_email.endswith('@meetadr.local'):
-                    dup_fac = Hospital.objects.filter(Q(manager_email__iexact=user_email) | Q(admin_user__email__iexact=user_email)).first() or                               Clinic.objects.filter(Q(manager_email__iexact=user_email) | Q(admin_user__email__iexact=user_email)).first()
+                # De-duplication check using pre-loaded maps (zero extra queries)
+                h_key = h_name.lower()
+                dup_emirate = existing_hosp_names.get(h_key) or existing_clinic_names.get(h_key)
+                if not dup_emirate and user_email and '@' in user_email and not user_email.endswith('@meetadr.local'):
+                    dup_emirate = existing_hosp_emails.get(user_email) or existing_clinic_emails.get(user_email)
+                if not dup_emirate and main_phone and len(main_phone) >= 7 and main_phone != '+971 4 000 0000':
+                    dup_emirate = existing_phones.get(main_phone)
 
-                if not dup_fac and main_phone and len(main_phone) >= 7 and main_phone != '+971 4 000 0000':
-                    dup_fac = Hospital.objects.filter(phone=main_phone).first() or Clinic.objects.filter(phone=main_phone).first()
-
-                if dup_fac:
+                if dup_emirate:
                     skipped_count += 1
                     errors.append({
                         'record': idx,
                         'name': h_name,
-                        'error': f"Facility '{h_name}' ({dup_fac.emirate or 'UAE'}) already exists in the system.",
+                        'error': f"Facility '{h_name}' ({dup_emirate}) already exists in the system.",
                         'skipped': True
                     })
                     continue
 
                 user = None
                 if user_email:
-                    if not User.objects.filter(email=user_email).exists():
-                        user = User.objects.create_user(
-                            email=user_email,
-                            password=password,
+                    existing_u = existing_user_map.get(user_email)
+                    if not existing_u:
+                        user = User(
+                            id=uuid.uuid4(),
+                            email=user_email[:254],
+                            password=_hash_bulk_password(password, pw_cache),
                             role=UserRole.HOSPITAL,
-                            name=mgr_name or h_name,
+                            name=(mgr_name or h_name)[:255],
                         )
+                        user.save()
+                        existing_user_map[user_email] = user
                     else:
-                        user = User.objects.filter(email=user_email).first()
+                        user = existing_u
 
                 if is_clinic:
                     fac = Clinic.objects.create(
@@ -986,6 +1064,17 @@ class AdminBulkImportHospitalsView(views.APIView):
                         admin_user=user,
                         status=FacilityStatus.ACTIVE,
                     )
+
+                if is_clinic:
+                    existing_clinic_names[h_key] = emirate or 'UAE'
+                    if user_email and not user_email.endswith('@meetadr.local'):
+                        existing_clinic_emails[user_email] = emirate or 'UAE'
+                else:
+                    existing_hosp_names[h_key] = emirate or 'UAE'
+                    if user_email and not user_email.endswith('@meetadr.local'):
+                        existing_hosp_emails[user_email] = emirate or 'UAE'
+                if main_phone and len(main_phone) >= 7:
+                    existing_phones.setdefault(main_phone, emirate or 'UAE')
 
                 created_count += 1
                 created_facilities.append({'id': str(fac.id), 'name': fac.name, 'type': 'clinic' if is_clinic else 'hospital'})
