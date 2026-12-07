@@ -110,7 +110,7 @@ class ClinicListSerializer(serializers.ModelSerializer):
     class Meta:
         model = Clinic
         fields = [
-            'id', 'name', 'name_ar', 'photo', 'location',
+            'id', 'name', 'name_ar', 'photo', 'logo', 'location',
             'address', 'address_ar', 'primary_specialty',
             'phone', 'operating_hours', 'operating_hours_ar',
             'about', 'about_ar', 'google_maps_url', 'insurance_plans', 'status', 'doctor_count',

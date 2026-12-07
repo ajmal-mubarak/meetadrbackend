@@ -6,7 +6,7 @@ from rest_framework import views, status, permissions
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser
 from apps.accounts.permissions import IsPlatformAdmin
-from apps.importers.storage_service import upload_photo, list_photos, delete_photo, delete_photos
+from apps.importers.storage_service import upload_photo, list_photos, delete_photo, delete_photos, convert_to_webp
 
 class AdminPhotoListView(views.APIView):
     """
@@ -73,6 +73,13 @@ class AdminPhotoUploadView(views.APIView):
 
                 content = f.read()
                 content_type = f.content_type
+                max_dim = 400 if str(category).strip().lower() == 'logos' else 1200
+                webp_bytes, webp_mime = convert_to_webp(content, max_dim=max_dim, quality=85)
+                if webp_mime == 'image/webp':
+                    content = webp_bytes
+                    content_type = 'image/webp'
+                    base_name = fname.rsplit('.', 1)[0] if '.' in fname else fname
+                    fname = f"{base_name}.webp"
                 res = upload_photo(
                     file_bytes=content,
                     filename=fname,

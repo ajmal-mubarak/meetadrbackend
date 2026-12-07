@@ -117,6 +117,18 @@ class Doctor(models.Model):
             )
 
 
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        try:
+            from apps.importers.storage_service import upload_base64_image_to_storage
+            if (update_fields is None or 'photo' in update_fields) and self.photo and self.photo.startswith('data:image/'):
+                self.photo = upload_base64_image_to_storage(
+                    self.photo, name_hint=self.name or 'doctor', category='doctors', max_dim=800, quality=85
+                )
+        except Exception:
+            pass
+        super().save(*args, **kwargs)
+
     def __str__(self):
         facility = self.hospital.name if self.hospital else (self.clinic.name if self.clinic else 'Unassigned')
         return f"Dr. {self.name} ({self.specialty} @ {facility})"

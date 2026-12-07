@@ -71,6 +71,19 @@ class Hospital(models.Model):
         return f"{self.name} ({self.status})"
 
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        try:
+            from apps.importers.storage_service import upload_base64_image_to_storage
+            if (update_fields is None or 'photo' in update_fields) and self.photo and self.photo.startswith('data:image/'):
+                self.photo = upload_base64_image_to_storage(
+                    self.photo, name_hint=self.name or 'hospital', category='hospitals', max_dim=1200, quality=85
+                )
+            if (update_fields is None or 'logo' in update_fields) and self.logo and self.logo.startswith('data:image/'):
+                self.logo = upload_base64_image_to_storage(
+                    self.logo, name_hint=f"{self.name or 'hospital'}_logo", category='logos', max_dim=400, quality=88
+                )
+        except Exception:
+            pass
         try:
             from apps.facilities.translation_service import auto_translate_facility
             auto_translate_facility(self)
@@ -142,6 +155,19 @@ class Clinic(models.Model):
         return f"{self.name} ({self.status})"
 
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        try:
+            from apps.importers.storage_service import upload_base64_image_to_storage
+            if (update_fields is None or 'photo' in update_fields) and self.photo and self.photo.startswith('data:image/'):
+                self.photo = upload_base64_image_to_storage(
+                    self.photo, name_hint=self.name or 'hospital', category='hospitals', max_dim=1200, quality=85
+                )
+            if (update_fields is None or 'logo' in update_fields) and self.logo and self.logo.startswith('data:image/'):
+                self.logo = upload_base64_image_to_storage(
+                    self.logo, name_hint=f"{self.name or 'hospital'}_logo", category='logos', max_dim=400, quality=88
+                )
+        except Exception:
+            pass
         try:
             from apps.facilities.translation_service import auto_translate_facility
             auto_translate_facility(self)

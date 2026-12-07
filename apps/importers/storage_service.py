@@ -3,12 +3,122 @@ Supabase Storage Integration Service.
 Handles uploading, listing, and managing photos in Supabase Object Storage.
 """
 import os
+import io
 import re
+import sys
 import json
+import uuid
+import base64
 import urllib.request
 import urllib.error
 import mimetypes
 from django.conf import settings
+
+try:
+    from PIL import Image, ImageOps
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+
+def convert_to_webp(raw_bytes: bytes, max_dim: int = 1200, quality: int = 85) -> tuple:
+    """
+    Convert raster image bytes (PNG, JPG, BMP, WebP, etc.) into an optimized WebP byte stream.
+    Preserves alpha transparency for transparent PNG logos and respects EXIF orientation.
+    Leaves SVG content untouched.
+    """
+    stripped = raw_bytes.lstrip()[:64].lower()
+    if stripped.startswith(b'<svg') or (stripped.startswith(b'<?xml') and b'<svg' in raw_bytes[:512].lower()):
+        return raw_bytes, 'image/svg+xml'
+
+    if not HAS_PIL:
+        return raw_bytes, ''
+
+    try:
+        img = Image.open(io.BytesIO(raw_bytes))
+        img = ImageOps.exif_transpose(img)
+
+        has_alpha = img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info)
+        if has_alpha:
+            img = img.convert('RGBA')
+        elif img.mode != 'RGB':
+            img = img.convert('RGB')
+
+        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+        out_buf = io.BytesIO()
+        img.save(out_buf, format='WEBP', quality=quality, method=4)
+        webp_bytes = out_buf.getvalue()
+        return webp_bytes, 'image/webp'
+    except Exception:
+        return raw_bytes, ''
+
+
+def upload_base64_image_to_storage(
+    value: str,
+    name_hint: str = 'image',
+    category: str = 'hospitals',
+    max_dim: int = 1200,
+    quality: int = 85,
+) -> str:
+    """
+    If `value` is a data:image/...;base64,... string, convert it to optimized WebP
+    and upload it to Supabase Storage, returning the public CDN URL.
+    Falls back safely to compressed data URL or original value if offline/unconfigured.
+    """
+    if not value or not isinstance(value, str):
+        return value
+
+    trimmed = value.strip()
+    if not trimmed.startswith('data:image/'):
+        return value
+
+    m = re.match(r'^data:(image/[a-zA-Z0-9.+\-]+);base64,(.+)$', trimmed, flags=re.DOTALL)
+    if not m:
+        return value
+
+    mime_type, b64_payload = m.group(1).lower(), m.group(2)
+    try:
+        raw_bytes = base64.b64decode(b64_payload)
+    except Exception:
+        return value
+
+    if mime_type == 'image/svg+xml':
+        out_bytes = raw_bytes
+        out_mime = 'image/svg+xml'
+        ext = 'svg'
+    else:
+        webp_bytes, webp_mime = convert_to_webp(raw_bytes, max_dim=max_dim, quality=quality)
+        if webp_mime == 'image/webp':
+            out_bytes = webp_bytes
+            out_mime = 'image/webp'
+            ext = 'webp'
+        else:
+            out_bytes = raw_bytes
+            out_mime = mime_type
+            ext = mime_type.split('/')[-1].split('+')[0] or 'jpg'
+
+    # In offline unit tests or when storage key is absent, keep compressed data URL without failing
+    _, secret_key, _ = get_storage_config()
+    if 'test' in sys.argv or not secret_key:
+        if out_mime == 'image/webp' and len(out_bytes) < len(raw_bytes):
+            return f"data:image/webp;base64,{base64.b64encode(out_bytes).decode('ascii')}"
+        return value
+
+    slug = re.sub(r'[^a-zA-Z0-9_\-]', '_', (name_hint or 'image')).strip('_')[:48] or 'image'
+    unique_name = f"{slug}_{uuid.uuid4().hex[:8]}.{ext}"
+    try:
+        res = upload_photo(
+            file_bytes=out_bytes,
+            filename=unique_name,
+            category=category,
+            content_type=out_mime,
+        )
+        return res.get('url') or value
+    except Exception:
+        if out_mime == 'image/webp' and len(out_bytes) < len(raw_bytes):
+            return f"data:image/webp;base64,{base64.b64encode(out_bytes).decode('ascii')}"
+        return value
 
 def get_storage_config():
     """Retrieve Supabase Storage configuration from environment or settings."""
