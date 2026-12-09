@@ -26,6 +26,7 @@ from apps.appointments.serializers import (
 from apps.appointments.services import recalculate_doctor_rating
 from apps.audit.utils import log_audit_event
 from apps.notifications.services import (
+    _format_doctor_name,
     notify_appointment_booked,
     notify_appointment_confirmed,
     notify_appointment_cancelled,
@@ -118,7 +119,7 @@ class AppointmentBookingView(views.APIView):
             return Response({
                 "error": "ValidationError",
                 "code": "DOCTOR_UNAVAILABLE",
-                "message": f"Dr. {doctor.name} is not available on {day_name}s."
+                "message": f"{_format_doctor_name(doctor)} is not available on {day_name}s."
             }, status=status.HTTP_400_BAD_REQUEST)
 
         standard_slots = schedule.standard_slots or []
@@ -188,7 +189,7 @@ class AppointmentBookingView(views.APIView):
             return Response({
                 "error": "ConflictError",
                 "code": "SLOT_ALREADY_BOOKED",
-                "message": f"The selected time slot ({time_slot}) with Dr. {doctor.name} has already been booked.",
+                "message": f"The selected time slot ({time_slot}) with {_format_doctor_name(doctor)} has already been booked.",
                 "details": {}
             }, status=status.HTTP_409_CONFLICT)
 
@@ -231,7 +232,7 @@ class AppointmentBookingView(views.APIView):
                 return Response({
                     "error": "ConflictError",
                     "code": "SLOT_ALREADY_BOOKED",
-                    "message": f"The selected time slot ({time_slot}) with Dr. {doctor.name} has already been booked.",
+                    "message": f"The selected time slot ({time_slot}) with {_format_doctor_name(doctor)} has already been booked.",
                     "details": {}
                 }, status=status.HTTP_409_CONFLICT)
             raise
@@ -483,7 +484,7 @@ class AppointmentRescheduleView(views.APIView):
             return Response({
                 "error": "ValidationError",
                 "code": "DOCTOR_UNAVAILABLE",
-                "message": f"Dr. {doctor.name} is not available on {day_name}s."
+                "message": f"{_format_doctor_name(doctor)} is not available on {day_name}s."
             }, status=status.HTTP_400_BAD_REQUEST)
 
         time_slot = str(slot_val).strip()

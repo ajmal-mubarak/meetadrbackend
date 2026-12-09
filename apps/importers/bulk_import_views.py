@@ -24,6 +24,8 @@ from apps.facilities.models import Hospital, Clinic, FacilityStatus
 from apps.facilities.facility_views import get_facility_for_user
 from apps.doctors.models import Doctor, DoctorSchedule
 from apps.audit.utils import log_audit_event
+from apps.importers.storage_service import list_all_photos
+from apps.importers.photo_matcher import PhotoMatchIndex, FacilityPhotoMatchIndex
 
 
 def parse_xlsx_cells(content_bytes):
@@ -323,16 +325,26 @@ def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_cl
     existing_doctors = list(
         Doctor.objects.select_related('user', 'hospital', 'clinic')
         .only(
-            'id', 'name', 'specialty', 'user_id', 'hospital_id', 'clinic_id',
+            'id', 'name', 'specialty', 'photo', 'user_id', 'hospital_id', 'clinic_id',
             'user__id', 'user__email',
-            'hospital__id', 'hospital__name',
-            'clinic__id', 'clinic__name',
+            'hospital__id', 'hospital__name', 'hospital__location', 'hospital__area',
+            'clinic__id', 'clinic__name', 'clinic__location', 'clinic__area',
         )
         .prefetch_related(
             Prefetch('hospitals', queryset=Hospital.objects.only('id')),
             Prefetch('clinics', queryset=Clinic.objects.only('id')),
         )
     )
+    known_fac_names = [getattr(h, 'name', '') for h in all_hospitals] + [getattr(c, 'name', '') for c in all_clinics]
+    if forced_hospital:
+        known_fac_names.append(getattr(forced_hospital, 'name', ''))
+    if forced_clinic:
+        known_fac_names.append(getattr(forced_clinic, 'name', ''))
+    try:
+        storage_photos = list_all_photos(category='doctors')
+        photo_index = PhotoMatchIndex(storage_photos, known_facility_names=known_fac_names) if storage_photos else None
+    except Exception:
+        photo_index = None
     doc_by_name_spec = {}
     doc_by_name = {}
     doc_by_user_email = {}
@@ -372,6 +384,7 @@ def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_cl
     existing_clinic_links = []
     primary_hosp_updates = []
     primary_clinic_updates = []
+    photo_updates = []
 
     HospThrough = Doctor.hospitals.through
     ClinicThrough = Doctor.clinics.through
@@ -404,16 +417,19 @@ def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_cl
         if full_title_raw:
             full_name = full_title_raw
             if forced_hospital is not None or forced_clinic is not None:
-                if not re.match(r'^(Dr\.|Mr\.|Ms\.|Mrs\.|Prof\.)\s', full_name, flags=re.IGNORECASE):
+                if not re.match(r'^(?:Dr\.?|Mr\.?|Ms\.?|Mrs\.?|Prof\.?)\s', full_name, flags=re.IGNORECASE):
                     full_name = f"Dr. {full_name}"
             if not first_name:
-                parts = re.sub(r'^(Dr\.|Mr\.|Ms\.|Mrs\.|Prof\.)\s*', '', full_name, flags=re.IGNORECASE).strip().split()
+                parts = re.sub(r'^(?:(?:Dr\.?|Doctor|Mr\.?|Ms\.?|Mrs\.?|Prof\.?)\s+)+', '', full_name, flags=re.IGNORECASE).strip().split()
                 first_name = parts[0] if parts else 'Doctor'
                 last_name = " ".join(parts[1:]) if len(parts) > 1 else 'Specialist'
         else:
             full_name = f"Dr. {first_name} {last_name}".strip()
 
-        full_name = _normalize_whitespace(re.sub(r'^(Dr\.\s*)+', 'Dr. ', full_name, flags=re.IGNORECASE))
+        if not re.match(r'^(?:Mr\.?|Ms\.?|Mrs\.?|Prof\.?)\s', full_name, flags=re.IGNORECASE):
+            full_name = _normalize_whitespace(re.sub(r'^(?:(?:Dr\.?|Doctor)\s+)+', 'Dr. ', full_name, flags=re.IGNORECASE))
+        else:
+            full_name = _normalize_whitespace(full_name)
         if not full_name or full_name == 'Dr.':
             full_name = 'Dr. Specialist'
 
@@ -492,6 +508,44 @@ def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_cl
             or rec.get('imageurl', '').strip()
             or rec.get('photo', '').strip()
         )
+        if photo_index and (not photo or not photo.lower().startswith(('http://', 'https://', 'data:image/'))):
+            doc_id_hint = (
+                rec.get('doctorid', '').strip()
+                or rec.get('licensenumber', '').strip()
+                or rec.get('license', '').strip()
+                or rec.get('empcode', '').strip()
+            )
+            fac_parts = []
+            if facility_hospital:
+                fac_parts.extend([facility_hospital.name or '', facility_hospital.location or '', getattr(facility_hospital, 'area', '') or ''])
+            elif facility_clinic:
+                fac_parts.extend([facility_clinic.name or '', facility_clinic.location or '', getattr(facility_clinic, 'area', '') or ''])
+            fac_parts.extend([
+                rec.get('hospitalname', '').strip(),
+                rec.get('clinicname', '').strip(),
+                rec.get('location', '').strip(),
+                rec.get('emiratelocation', '').strip(),
+            ])
+            fac_text = ' '.join(p for p in fac_parts if p)
+            matched_photo = photo_index.match_doctor(
+                full_name=full_name,
+                facility_text=fac_text,
+                photo_field=photo,
+                doctor_id=doc_id_hint,
+            )
+            if not matched_photo and first_name and last_name:
+                combined_fl = f"{first_name} {last_name}".strip()
+                if combined_fl.lower() != full_name.lower():
+                    matched_photo = photo_index.match_doctor(
+                        full_name=combined_fl,
+                        facility_text=fac_text,
+                        photo_field=photo,
+                        doctor_id=doc_id_hint,
+                    )
+            if matched_photo and matched_photo.get('url'):
+                photo = matched_photo['url']
+            elif photo and not photo.lower().startswith(('http://', 'https://', 'data:image/')):
+                photo = ''
         location = (
             rec.get('emiratelocation', '').strip()
             or rec.get('location', '').strip()
@@ -547,6 +601,10 @@ def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_cl
                             dup_doc.clinic = facility_clinic
                             primary_clinic_updates.append(dup_doc)
                         linked_new_facility = True
+
+                if dup_doc and not (dup_doc.photo or '').strip() and photo:
+                    dup_doc.photo = photo
+                    photo_updates.append(dup_doc)
 
                 if linked_new_facility:
                     created_count += 1
@@ -672,6 +730,8 @@ def _bulk_import_doctors_core(records, fname='', forced_hospital=None, forced_cl
             Doctor.objects.bulk_update(primary_hosp_updates, ['hospital'], batch_size=100)
         if primary_clinic_updates:
             Doctor.objects.bulk_update(primary_clinic_updates, ['clinic'], batch_size=100)
+        if photo_updates:
+            Doctor.objects.bulk_update(photo_updates, ['photo'], batch_size=100)
 
     return created_count, skipped_count, errors, created_doctors
 
@@ -826,6 +886,32 @@ class AdminBulkImportHospitalsView(views.APIView):
         }
         pw_cache = {}
 
+        try:
+            hosp_photos = list_all_photos(category='hospitals')
+            hosp_photo_index = FacilityPhotoMatchIndex(hosp_photos) if hosp_photos else None
+        except Exception:
+            hosp_photo_index = None
+        try:
+            hosp_logos = list_all_photos(category='logos')
+            hosp_logo_index = FacilityPhotoMatchIndex(hosp_logos) if hosp_logos else None
+        except Exception:
+            hosp_logo_index = None
+
+        hosp_name_counts = {}
+        for rec_item in records:
+            rn = _normalize_whitespace(
+                rec_item.get('facilitynameenglish', '')
+                or rec_item.get('hospitalname', '')
+                or rec_item.get('facilityname', '')
+                or rec_item.get('name', '')
+            )
+            if rn:
+                rk = re.sub(r'[^a-z0-9]+', '', rn.lower())
+                hosp_name_counts[rk] = hosp_name_counts.get(rk, 0) + 1
+        for hn in list(existing_hosp_names.keys()) + list(existing_clinic_names.keys()):
+            rk = re.sub(r'[^a-z0-9]+', '', hn.lower())
+            hosp_name_counts[rk] = hosp_name_counts.get(rk, 0) + 1
+
         for idx, rec in enumerate(records, 1):
             h_name = _normalize_whitespace(
                 rec.get('facilitynameenglish', '')
@@ -937,6 +1023,30 @@ class AdminBulkImportHospitalsView(views.APIView):
                 or rec.get('logourl', '').strip()
                 or rec.get('logo', '').strip()
             )
+            fac_loc_hint = ' '.join(p for p in [emirate, clean_area, loc_val] if p)
+            is_dup_fac_name = hosp_name_counts.get(re.sub(r'[^a-z0-9]+', '', h_name.lower()), 1) > 1
+            if hosp_photo_index and (not photo or not photo.lower().startswith(('http://', 'https://', 'data:image/'))):
+                matched_hphoto = hosp_photo_index.match_facility(
+                    facility_name=h_name,
+                    location_text=fac_loc_hint,
+                    photo_field=photo,
+                    is_duplicate_name=is_dup_fac_name,
+                )
+                if matched_hphoto and matched_hphoto.get('url'):
+                    photo = matched_hphoto['url']
+                elif photo and not photo.lower().startswith(('http://', 'https://', 'data:image/')):
+                    photo = ''
+            if hosp_logo_index and (not logo or not logo.lower().startswith(('http://', 'https://', 'data:image/'))):
+                matched_hlogo = hosp_logo_index.match_facility(
+                    facility_name=h_name,
+                    location_text=fac_loc_hint,
+                    photo_field=logo,
+                    is_duplicate_name=is_dup_fac_name,
+                )
+                if matched_hlogo and matched_hlogo.get('url'):
+                    logo = matched_hlogo['url']
+                elif logo and not logo.lower().startswith(('http://', 'https://', 'data:image/')):
+                    logo = ''
             ins_raw = (
                 rec.get('acceptedinsurances', '').strip()
                 or rec.get('acceptedinsurance', '').strip()
@@ -1000,6 +1110,14 @@ class AdminBulkImportHospitalsView(views.APIView):
                 user = None
                 if user_email:
                     existing_u = existing_user_map.get(user_email)
+                    if existing_u and (
+                        existing_u.role != UserRole.HOSPITAL
+                        or hasattr(existing_u, 'hospital_facility')
+                        or hasattr(existing_u, 'clinic_facility')
+                    ):
+                        local_part = user_email.split('@')[0][:32]
+                        user_email = f"{local_part}_{uuid.uuid4().hex[:6]}@hospital.meetadr.local"
+                        existing_u = existing_user_map.get(user_email)
                     if not existing_u:
                         user = User(
                             id=uuid.uuid4(),

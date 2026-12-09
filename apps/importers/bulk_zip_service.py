@@ -20,7 +20,8 @@ from PIL import Image, ImageOps
 from apps.doctors.models import Doctor, BulkDoctorImportJob
 from apps.facilities.models import Hospital, Clinic, FacilityStatus
 from apps.accounts.models import UserRole
-from apps.importers.storage_service import upload_photo
+from apps.importers.storage_service import upload_photo, list_all_photos
+from apps.importers.photo_matcher import PhotoMatchIndex
 
 User = get_user_model()
 
@@ -131,6 +132,15 @@ class BulkDoctorZipService:
         z = zipfile.ZipFile(zip_file_obj)
         photo_map, invalid_files, _ = cls.inspect_zip(zip_file_obj)
 
+        known_fac_names = list(Hospital.objects.values_list('name', flat=True)) + list(
+            Clinic.objects.values_list('name', flat=True)
+        )
+        zip_items = [
+            {'name': os.path.basename(internal_path), 'path': internal_path}
+            for internal_path in dict.fromkeys(photo_map.values())
+        ]
+        zip_index = PhotoMatchIndex(zip_items, known_facility_names=known_fac_names)
+
         total_records = len(excel_records)
         matched_photos_count = 0
         missing_photos_count = 0
@@ -208,28 +218,34 @@ class BulkDoctorZipService:
             if is_duplicate:
                 duplicate_count += 1
 
-            # Photo matching logic
-            matched_zip_file = None
-
-            # Try candidate lookup keys in priority:
-            candidates = []
-            if photo_field:
-                candidates.append(normalize_key(photo_field))
-                base_p, _ = os.path.splitext(photo_field)
-                candidates.append(normalize_key(base_p))
-            if doc_id:
-                candidates.append(normalize_key(doc_id))
-            if first_name and last_name:
-                candidates.append(normalize_key(f"{first_name}_{last_name}"))
-                candidates.append(normalize_key(f"{first_name}{last_name}"))
-            if full_name:
-                candidates.append(normalize_key(full_name))
-
-            for cand in candidates:
-                if cand and cand in photo_map:
-                    matched_zip_file = photo_map[cand]
-                    matched_zip_filenames.add(matched_zip_file)
-                    break
+            # Photo matching logic (supports exact name, title-stripping, and _HOSPITAL suffix matching)
+            fac_parts = [
+                getattr(target_hospital, 'name', '') if target_hospital else '',
+                getattr(target_hospital, 'location', '') if target_hospital else '',
+                getattr(target_hospital, 'area', '') if target_hospital else '',
+                rec.get('hospitalname', '').strip(),
+                rec.get('clinicname', '').strip(),
+                rec.get('location', '').strip(),
+            ]
+            fac_text = ' '.join(p for p in fac_parts if p)
+            matched_item = zip_index.match_doctor(
+                full_name=full_name,
+                facility_text=fac_text,
+                photo_field=photo_field,
+                doctor_id=doc_id,
+            )
+            if not matched_item and first_name and last_name:
+                combined_fl = f"{first_name} {last_name}".strip()
+                if combined_fl.lower() != full_name.lower():
+                    matched_item = zip_index.match_doctor(
+                        full_name=combined_fl,
+                        facility_text=fac_text,
+                        photo_field=photo_field,
+                        doctor_id=doc_id,
+                    )
+            matched_zip_file = matched_item['path'] if matched_item else None
+            if matched_zip_file:
+                matched_zip_filenames.add(matched_zip_file)
 
             has_photo = bool(matched_zip_file)
             if has_photo:
@@ -320,8 +336,28 @@ class BulkDoctorZipService:
                 z = zipfile.ZipFile(zip_file_obj)
                 photo_map, _, _ = cls.inspect_zip(zip_file_obj)
 
+                known_fac_names = list(Hospital.objects.values_list('name', flat=True)) + list(
+                    Clinic.objects.values_list('name', flat=True)
+                )
+                zip_items = [
+                    {'name': os.path.basename(internal_path), 'path': internal_path}
+                    for internal_path in dict.fromkeys(photo_map.values())
+                ]
+                zip_index = PhotoMatchIndex(zip_items, known_facility_names=known_fac_names)
+
+                try:
+                    existing_storage_photos = list_all_photos(category='doctors')
+                    storage_index = (
+                        PhotoMatchIndex(existing_storage_photos, known_facility_names=known_fac_names)
+                        if existing_storage_photos
+                        else None
+                    )
+                except Exception:
+                    storage_index = None
+
                 # 1. Pre-match, read bytes, and optimize on main thread safely
                 items_to_upload = []
+                fallback_storage_urls = {}
                 for idx, rec in enumerate(excel_records, start=1):
                     photo_field = (
                         rec.get('doctorphotofilename', '').strip()
@@ -346,23 +382,32 @@ class BulkDoctorZipService:
                         or rec.get('name', '').strip()
                         or f"{first_name} {last_name}".strip()
                     )
-                    candidates = []
-                    if photo_field:
-                        candidates.append(normalize_key(photo_field))
-                        base_p, _ = os.path.splitext(photo_field)
-                        candidates.append(normalize_key(base_p))
-                    if doc_id:
-                        candidates.append(normalize_key(doc_id))
-                    if first_name and last_name:
-                        candidates.append(normalize_key(f"{first_name}_{last_name}"))
-                    if full_name:
-                        candidates.append(normalize_key(full_name))
+                    fac_parts = [
+                        getattr(target_hospital, 'name', '') if target_hospital else '',
+                        getattr(target_hospital, 'location', '') if target_hospital else '',
+                        getattr(target_hospital, 'area', '') if target_hospital else '',
+                        rec.get('hospitalname', '').strip(),
+                        rec.get('clinicname', '').strip(),
+                        rec.get('location', '').strip(),
+                    ]
+                    fac_text = ' '.join(p for p in fac_parts if p)
 
-                    matched_zip_file = None
-                    for cand in candidates:
-                        if cand and cand in photo_map:
-                            matched_zip_file = photo_map[cand]
-                            break
+                    matched_item = zip_index.match_doctor(
+                        full_name=full_name,
+                        facility_text=fac_text,
+                        photo_field=photo_field,
+                        doctor_id=doc_id,
+                    )
+                    if not matched_item and first_name and last_name:
+                        combined_fl = f"{first_name} {last_name}".strip()
+                        if combined_fl.lower() != full_name.lower():
+                            matched_item = zip_index.match_doctor(
+                                full_name=combined_fl,
+                                facility_text=fac_text,
+                                photo_field=photo_field,
+                                doctor_id=doc_id,
+                            )
+                    matched_zip_file = matched_item['path'] if matched_item else None
 
                     if matched_zip_file:
                         clean_filename = f"doc_{(doc_id or full_name).lower()}_{idx}.webp"
@@ -373,6 +418,15 @@ class BulkDoctorZipService:
                             items_to_upload.append((idx, webp_bytes, clean_filename))
                         except Exception:
                             pass
+                    elif storage_index:
+                        matched_storage = storage_index.match_doctor(
+                            full_name=full_name,
+                            facility_text=fac_text,
+                            photo_field=photo_field,
+                            doctor_id=doc_id,
+                        )
+                        if matched_storage and matched_storage.get('url'):
+                            fallback_storage_urls[idx] = matched_storage['url']
 
                 total_photos = len(items_to_upload)
                 uploaded_photo_urls = {}
@@ -476,11 +530,13 @@ class BulkDoctorZipService:
                             if not dup_q.exists():
                                 dup_q = Doctor.objects.filter(name__iexact=full_name, specialty__iexact=specialty)
 
+                            photo_url = uploaded_photo_urls.get(idx) or fallback_storage_urls.get(idx, '')
+
                             if dup_q.exists():
+                                if photo_url:
+                                    dup_q.filter(photo='').update(photo=photo_url)
                                 skipped += 1
                                 continue
-
-                            photo_url = uploaded_photo_urls.get(idx, '')
 
                             # Create user account with pre-hashed default password
                             user_email = email or f"doc_{normalize_key(doc_id or full_name)}_{idx}@meetadr.local"

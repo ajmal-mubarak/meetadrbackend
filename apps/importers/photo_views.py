@@ -6,7 +6,8 @@ from rest_framework import views, status, permissions
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser
 from apps.accounts.permissions import IsPlatformAdmin
-from apps.importers.storage_service import upload_photo, list_photos, delete_photo, delete_photos, convert_to_webp
+from apps.importers.storage_service import upload_photo, list_photos, list_all_photos, delete_photo, delete_photos, convert_to_webp
+from apps.importers.photo_matcher import match_and_link_doctors, match_and_link_facilities
 
 class AdminPhotoListView(views.APIView):
     """
@@ -21,7 +22,10 @@ class AdminPhotoListView(views.APIView):
         offset = int(request.query_params.get('offset', 0))
 
         try:
-            photos = list_photos(category=category, limit=limit, offset=offset)
+            if offset == 0 and limit >= 1000:
+                photos = list_all_photos(category=category)
+            else:
+                photos = list_photos(category=category, limit=limit, offset=offset)
             return Response({
                 'success': True,
                 'category': category,
@@ -90,14 +94,110 @@ class AdminPhotoUploadView(views.APIView):
             except Exception as e:
                 errors.append({'name': fname, 'error': str(e)})
 
+        matched_doctors_count = 0
+        matched_doctors = []
+        matched_facilities_count = 0
+        matched_facilities = []
+        clean_cat = str(category).strip().lower()
+        if clean_cat == 'doctors' and uploaded:
+            try:
+                link_res = match_and_link_doctors(uploaded, overwrite_existing=True)
+                matched_doctors_count = link_res.get('matched_count', 0)
+                matched_doctors = link_res.get('updated_doctors', [])
+            except Exception:
+                pass
+        elif clean_cat in ('hospitals', 'logos') and uploaded:
+            try:
+                fac_res = match_and_link_facilities(uploaded, category=clean_cat, overwrite_existing=True)
+                matched_facilities_count = fac_res.get('matched_count', 0)
+                matched_facilities = fac_res.get('updated_facilities', [])
+            except Exception:
+                pass
+
+        # Clean up older non-WebP duplicates (.png/.jpg/.jpeg) for newly uploaded .webp photos
+        if uploaded:
+            try:
+                existing_items = list_all_photos(category=clean_cat)
+                uploaded_webp_by_stem = {
+                    res['name'].rsplit('.', 1)[0].lower(): res['url']
+                    for res in uploaded
+                    if res.get('name', '').lower().endswith('.webp') and res.get('url')
+                }
+                dup_items = [
+                    item
+                    for item in existing_items
+                    if not item['name'].lower().endswith('.webp')
+                    and '.' in item['name']
+                    and item['name'].rsplit('.', 1)[0].lower() in uploaded_webp_by_stem
+                ]
+                if dup_items:
+                    from apps.doctors.models import Doctor
+                    from apps.facilities.models import Hospital, Clinic
+                    for item in dup_items:
+                        new_url = uploaded_webp_by_stem[item['name'].rsplit('.', 1)[0].lower()]
+                        old_url = item.get('url')
+                        if old_url and new_url and old_url != new_url:
+                            Doctor.objects.filter(photo=old_url).update(photo=new_url)
+                            Hospital.objects.filter(photo=old_url).update(photo=new_url)
+                            Hospital.objects.filter(logo=old_url).update(logo=new_url)
+                            Clinic.objects.filter(photo=old_url).update(photo=new_url)
+                            Clinic.objects.filter(logo=old_url).update(logo=new_url)
+                    delete_photos([item['path'] for item in dup_items])
+            except Exception:
+                pass
+
         return Response({
             'success': True,
             'category': category,
             'total': len(files),
             'uploaded_count': len(uploaded),
             'uploaded': uploaded,
+            'matched_doctors_count': matched_doctors_count,
+            'matched_doctors': matched_doctors,
+            'matched_facilities_count': matched_facilities_count,
+            'matched_facilities': matched_facilities,
             'errors': errors
         }, status=status.HTTP_201_CREATED if uploaded else status.HTTP_400_BAD_REQUEST)
+
+
+class AdminPhotoAutoMatchView(views.APIView):
+    """
+    Match uploaded photos in Supabase Storage ('doctors', 'hospitals', 'logos')
+    to matching database records.
+    POST /api/v1/admin/photos/auto-match/
+    """
+    permission_classes = [IsPlatformAdmin]
+
+    def post(self, request):
+        category = (request.data.get('category') or 'doctors').strip().lower()
+        if category not in ('doctors', 'hospitals', 'logos'):
+            return Response(
+                {'success': False, 'error': "Category must be 'doctors', 'hospitals', or 'logos'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        overwrite = bool(request.data.get('overwrite', False))
+        try:
+            photos = list_all_photos(category=category)
+            if category == 'doctors':
+                link_res = match_and_link_doctors(photos, overwrite_existing=overwrite)
+                return Response({
+                    'success': True,
+                    'category': category,
+                    'scanned_photos': len(photos),
+                    'matched_count': link_res.get('matched_count', 0),
+                    'matched_doctors': link_res.get('updated_doctors', []),
+                }, status=status.HTTP_200_OK)
+            else:
+                fac_res = match_and_link_facilities(photos, category=category, overwrite_existing=overwrite)
+                return Response({
+                    'success': True,
+                    'category': category,
+                    'scanned_photos': len(photos),
+                    'matched_count': fac_res.get('matched_count', 0),
+                    'matched_facilities': fac_res.get('updated_facilities', []),
+                }, status=status.HTTP_200_OK)
+        except Exception as e:
+            return Response({'success': False, 'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 class AdminPhotoDeleteView(views.APIView):
     """

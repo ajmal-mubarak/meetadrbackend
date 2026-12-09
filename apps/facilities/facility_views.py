@@ -820,6 +820,16 @@ class AdminProviderListView(views.APIView):
             target_email = u_name.lower() if '@' in u_name else (manager_email.lower().strip() if manager_email else f"{u_name.lower()}@hospital.meetadr.local")
             existing_user = User.objects.filter(email=target_email).first()
             if existing_user:
+                if existing_user.role != UserRole.HOSPITAL:
+                    return Response(
+                        {
+                            'error': (
+                                f"Account '{target_email}' already belongs to a {existing_user.role} user. "
+                                "Please enter a unique login username/email for this facility."
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 if hasattr(existing_user, 'hospital_facility') or hasattr(existing_user, 'clinic_facility'):
                     unique_suffix = uuid.uuid4().hex[:6]
                     target_email = f"{u_name.split('@')[0]}_{unique_suffix}@hospital.meetadr.local"

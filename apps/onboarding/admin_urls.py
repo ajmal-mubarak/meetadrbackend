@@ -31,6 +31,7 @@ from apps.importers.photo_views import (
     AdminPhotoListView,
     AdminPhotoUploadView,
     AdminPhotoDeleteView,
+    AdminPhotoAutoMatchView,
 )
 from apps.importers.bulk_import_views import (
     AdminBulkImportDoctorsView,
@@ -70,6 +71,7 @@ urlpatterns = [
     path('photos/', AdminPhotoListView.as_view(), name='admin_photos_list'),
     path('photos/upload/', AdminPhotoUploadView.as_view(), name='admin_photos_upload'),
     path('photos/delete/', AdminPhotoDeleteView.as_view(), name='admin_photos_delete'),
+    path('photos/auto-match/', AdminPhotoAutoMatchView.as_view(), name='admin_photos_auto_match'),
 
     # Excel / CSV Bulk Importers & Blank Templates: /api/v1/admin/import/
     path('import/doctors/', AdminBulkImportDoctorsView.as_view(), name='admin_import_doctors'),

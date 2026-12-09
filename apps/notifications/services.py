@@ -1,4 +1,5 @@
 """Domain Notification Service."""
+import re
 import logging
 from typing import Optional
 from django.contrib.auth import get_user_model
@@ -38,13 +39,23 @@ def create_notification(
 
 
 def _format_doctor_name(doctor) -> str:
-    name = getattr(doctor, 'name', 'Doctor')
-    return name if name.startswith("Dr.") else f"Dr. {name}"
+    raw_name = (getattr(doctor, 'name', '') or 'Doctor').strip()
+    if not raw_name:
+        return 'Dr. Doctor'
+    if re.match(r'^(?:prof\.?|mr\.?|mrs\.?|ms\.?|miss|د\.)\b', raw_name, flags=re.IGNORECASE):
+        return raw_name
+    without_dr = re.sub(r'^(?:(?:dr\.?|doctor)\s+)+', '', raw_name, flags=re.IGNORECASE).strip()
+    return f"Dr. {without_dr or 'Doctor'}"
 
 
 def _format_doctor_last_name(doctor) -> str:
     raw_name = getattr(doctor, 'name', '') or 'Doctor'
-    clean = raw_name.replace("Dr.", "").replace("Dr ", "").strip()
+    clean = re.sub(
+        r'^(?:(?:dr\.?|doctor|prof\.?|mr\.?|mrs\.?|ms\.?|miss)\s+)+',
+        '',
+        raw_name.strip(),
+        flags=re.IGNORECASE,
+    ).strip()
     parts = clean.split()
     if not parts:
         return "Doctor"
@@ -311,7 +322,7 @@ def notify_appointment_booked(appointment):
         create_notification(
             user=facility_admin,
             title="New Booking Received",
-            description=f"New booking for Dr. {doc_name} at {facility_name} ({location}) on {appointment.date} at {appointment.time_slot}.",
+            description=f"New booking for {doc_name} at {facility_name} ({location}) on {appointment.date} at {appointment.time_slot}.",
             notification_type=NotificationType.APPOINTMENT,
             link="/hospital/dashboard"
         )
@@ -321,7 +332,7 @@ def notify_appointment_booked(appointment):
         create_notification(
             user=admin_u,
             title="New Booking Received",
-            description=f"New booking at {facility_name} ({location}) for Dr. {doc_name} on {appointment.date} at {appointment.time_slot}.",
+            description=f"New booking at {facility_name} ({location}) for {doc_name} on {appointment.date} at {appointment.time_slot}.",
             notification_type=NotificationType.APPOINTMENT,
             link="/admin/bookings"
         )

@@ -256,6 +256,24 @@ def list_photos(category: str = 'doctors', limit: int = 100, offset: int = 0) ->
 
     return results
 
+
+def list_all_photos(category: str = 'doctors', page_size: int = 1000, max_pages: int = 20) -> list:
+    """
+    Fetch all photos in Supabase Storage for a category across paginated batches.
+    """
+    all_items = []
+    offset = 0
+    for _ in range(max_pages):
+        batch = list_photos(category=category, limit=page_size, offset=offset)
+        if not batch:
+            break
+        all_items.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += len(batch)
+    return all_items
+
+
 def delete_photos(paths: list) -> bool:
     """
     Delete one or multiple photos by path (e.g. ['doctors/dr_ahmed.jpg', ...]).
